@@ -6,7 +6,7 @@
 
 const STATE = window.__OBS_STATE;
 const O = window.OBS;
-const { summaryFor, summaryClass, renderDetailHTML, fmtTs, trunc, shortId, fetchSessionEvents, renderSessions, apiUrl, authHeaders, fmtRel, fmtTokens, saveURLState, getContextWindow, toolNamePillHTML } = O;
+const { summaryFor, summaryClass, renderDetailHTML, fmtTs, trunc, shortId, fetchSessionEvents, renderSessions, apiUrl, authHeaders, fmtRel, fmtTokens, saveURLState, getContextWindow, toolNamePillHTML, typePillHTML, copyButtonHTML, mergeEvents, escapeHtml } = O;
 
 const LANES = new Map();
 let autoAddLanes = true;
@@ -96,7 +96,7 @@ window.__swimlaneGetLanes = () => Array.from(LANES.keys());
 window.__swimlaneStatsUpdate = function(sid, stats) {
   const lane = LANES.get(sid);
   if (!lane) return;
-  lane.costStr = `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
+  lane.costStr = `$${(stats.total_cost ?? 0).toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
   updateLaneHeader(sid);
 };
 
@@ -125,18 +125,26 @@ function createLane(sid) {
   const col = document.createElement("div");
   col.className = "lane-column";
   col.id = `lane-${sid}`;
+  col.dataset.sid = sid;
 
   const header = document.createElement("div");
   header.className = "lane-header";
   const costStr = (STATE.sessionStats[sid]?.total_cost !== undefined) ? `$${STATE.sessionStats[sid].total_cost.toFixed(4)}` : "";
+  // Session ids, names and models are agent-supplied: escaped in markup, and
+  // the close button is wired with a listener rather than an inline handler.
+  const esid = escapeHtml(sid);
   header.innerHTML = `
-    <span class="lane-dot off" id="lane-dot-${sid}"></span>
+    <span class="lane-dot off" id="lane-dot-${esid}"></span>
     <span class="lane-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-    <span class="lane-model">${sess?.model ?? ""}</span>
-    <span class="lane-cost" id="lane-cost-${sid}">${costStr}</span>
-    <span id="lane-age-${sid}" style="color:var(--muted);font-size:8px;margin-left:auto;"></span>
-    <button class="lane-close" title="Close lane" onclick="event.stopPropagation();window.__swimlaneToggle('${sid}')">×</button>
+    <span class="lane-model">${escapeHtml(sess?.model ?? "")}</span>
+    <span class="lane-cost" id="lane-cost-${esid}">${escapeHtml(costStr)}</span>
+    <span id="lane-age-${esid}" style="color:var(--muted);font-size:8px;margin-left:auto;"></span>
+    <button class="lane-close" title="Close lane">×</button>
   `;
+  header.querySelector(".lane-close").addEventListener("click", (e) => {
+    e.stopPropagation();
+    window.__swimlaneToggle(sid);
+  });
 
   // Compressed metrics line under the main header: events · in · out · ctx %
   const header2 = document.createElement("div");
@@ -209,11 +217,17 @@ async function loadLaneEvents(sid) {
   const lane = LANES.get(sid);
   if (!lane) return;
   const events = await fetchSessionEvents(sid);
-  if (events?.length) {
-    lane.events = events;
-    lane.lastSeq = events[events.length - 1].seq;
+  if (LANES.get(sid) !== lane) return;
+  // Live events may have landed while the history was loading: merge, never
+  // overwrite (the old code also dropped history older than those events).
+  const merged = mergeEvents(events, lane.events);
+  if (merged.length) {
+    lane.events = merged;
+    lane.lastSeq = merged[merged.length - 1].seq;
+    lane.loaded = true;
     renderLaneBody(sid);
     updateLaneAge(sid);
+    updateLaneRow2(sid);
   }
 }
 
@@ -222,11 +236,15 @@ async function resyncAllLanes() {
   for (const [sid, lane] of LANES) {
     if (lane.lastSeq >= 0) {
       ps.push(fetchSessionEvents(sid, lane.lastSeq).then(events => {
-        if (events?.length) {
-          for (const evt of events) {
-            if (evt.seq > lane.lastSeq) { lane.events.push(evt); lane.lastSeq = evt.seq; appendLaneDOM(sid, evt); }
-          }
+        if (LANES.get(sid) !== lane || !events?.length) return;
+        const known = new Set(lane.events.map(e => e.event_id));
+        for (const evt of events) {
+          if (known.has(evt.event_id)) continue;
+          lane.events.push(evt);
+          if (evt.seq > lane.lastSeq) lane.lastSeq = evt.seq;
+          appendLaneDOM(sid, evt);
         }
+        updateLaneRow2(sid);
       }));
     } else { ps.push(loadLaneEvents(sid)); }
   }
@@ -238,13 +256,16 @@ async function resyncAllLanes() {
 
 function routeSSEEvent(evt) {
   if (!LANES.has(evt.session_id)) {
-    if (autoAddLanes) createLane(evt.session_id);
-    else return;
+    // A session the user hid stays hidden: its next event must not bring the
+    // lane straight back.
+    if (!autoAddLanes || (STATE.hiddenSessions.has(evt.session_id) && !STATE.showHidden)) return;
+    createLane(evt.session_id);
   }
   const lane = LANES.get(evt.session_id);
-  if (!lane || evt.seq <= lane.lastSeq) return;
+  if (!lane || lane.events.some(e => e.event_id === evt.event_id)) return;
+  if (evt.seq <= lane.lastSeq && lane.loaded) return;
   lane.events.push(evt);
-  lane.lastSeq = evt.seq;
+  if (evt.seq > lane.lastSeq) lane.lastSeq = evt.seq;
   appendLaneDOM(evt.session_id, evt, true);
   updateLaneAge(evt.session_id);
   updateLaneRow2(evt.session_id);
@@ -268,7 +289,7 @@ function appendLaneDOM(sid, evt, isLive = false) {
 
   const row = document.createElement("div");
   row.className = "lane-evt";
-  row.innerHTML = `<span class="lane-evt-ts">${fmtTs(evt.ts)}</span><span class="lane-evt-type"><span class="pill ${evt.type}">${evt.type.replace(/_/g," ")}</span>${toolNamePillHTML(evt)}</span><span class="lane-evt-summary ${summaryClass(evt)}">${summaryFor(evt)}</span>`;
+  row.innerHTML = `<span class="lane-evt-ts">${escapeHtml(fmtTs(evt.ts))}</span><span class="lane-evt-type">${typePillHTML(evt.type)}${toolNamePillHTML(evt)}</span><span class="lane-evt-summary ${summaryClass(evt)}">${escapeHtml(summaryFor(evt))}</span>`;
 
   if (isLive) {
     row.style.setProperty("--pulse-color", pulseColorFor(evt.type));
@@ -279,8 +300,7 @@ function appendLaneDOM(sid, evt, isLive = false) {
 
   const detail = document.createElement("div");
   detail.className = "lane-evt-detail";
-  const cBtn = `<button class="copy-btn" onclick="event.stopPropagation();OBS.copyEvent('${evt.event_id}')">📋</button>`;
-  detail.innerHTML = `${cBtn}<pre>${escapeHtml(JSON.stringify(evt.payload, null, 2))}</pre>`;
+  detail.innerHTML = `${copyButtonHTML(evt)}<pre>${escapeHtml(JSON.stringify(evt.payload, null, 2))}</pre>`;
 
   row.addEventListener("click", () => detail.classList.toggle("open"));
 
@@ -386,9 +406,5 @@ function updateLaneAge(sid) {
 }
 
 setInterval(() => { for (const sid of LANES.keys()) updateLaneAge(sid); }, 2000);
-
-// ─── Helpers (mirrored from app.js since we're in an IIFE) ──────────────────
-
-function escapeHtml(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 
 })();

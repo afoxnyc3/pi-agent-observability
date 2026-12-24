@@ -147,18 +147,53 @@ function ingestEvent(event: ObsEvent): string | null {
   const row = toRow(event);
   const result = q.insertEvent.run(row);
   const isNew = result.changes > 0;
-
-  if (isNew) {
-    q.upsertSession.run(toSessionRow(event));
-  } else {
-    q.upsertSessionNoBump.run(toSessionRow(event));
-  }
-
-  if (isNew) {
-    broadcastEvent(event);
-  }
-
+  // A duplicate (same event_id, or same (session_id, seq)) carries nothing new,
+  // so it must not touch the session row: doing so could create a session that
+  // owns no events.
+  if (isNew) q.upsertSession.run(toSessionRow(event));
   return isNew ? event.event_id : null;
+}
+
+// Event types are an open set (new ones ingest without a server change), but
+// the name is used as an identifier downstream, so keep it to a safe shape.
+const EVENT_TYPE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+
+const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const optionalString = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
+
+/**
+ * Validate one inbound event and normalize its optional fields. Returns the
+ * reason it is unusable, or null when it is safe to store. Nothing reaches
+ * SQLite unvalidated: a single malformed event used to fail the whole request
+ * with a 500 (leaving the batch half-ingested) or store a row that broke every
+ * reader of /sessions.
+ */
+function normalizeEvent(evt: any): string | null {
+  if (!evt || typeof evt !== "object" || Array.isArray(evt)) return "event must be an object";
+  if (!isNonEmptyString(evt.event_id)) return "event_id is required";
+  if (!isNonEmptyString(evt.type) || !EVENT_TYPE_RE.test(evt.type)) return "type must be a lowercase identifier";
+  if (!isNonEmptyString(evt.session_id)) return "session_id is required";
+  if (!isNonEmptyString(evt.ts) || Number.isNaN(Date.parse(evt.ts))) return "ts must be an ISO-8601 timestamp";
+  if (!Number.isInteger(evt.seq) || evt.seq < 0) return "seq must be a non-negative integer";
+  // Sorting and the `since` filter compare timestamps as strings, so store one canonical form.
+  evt.ts = new Date(evt.ts).toISOString();
+  evt.pool = isNonEmptyString(evt.pool) ? evt.pool : "default";
+  evt.tags = Array.isArray(evt.tags) ? evt.tags.filter(isNonEmptyString) : [];
+  evt.cwd = typeof evt.cwd === "string" ? evt.cwd : "";
+  evt.agent_name = optionalString(evt.agent_name);
+  evt.session_file = optionalString(evt.session_file);
+  evt.provider = optionalString(evt.provider);
+  evt.model = optionalString(evt.model);
+  if (evt.payload === undefined || evt.payload === null) evt.payload = {};
+  return null;
+}
+
+/** Parse an integer query param, falling back to `dflt` and clamping to [min, max]. */
+function intParam(raw: string | null, dflt: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === "") return dflt;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(Math.max(Math.trunc(n), min), max);
 }
 
 // ─── Request body reader with size cap ─────────────────────────────────────
@@ -168,7 +203,12 @@ async function readBody(req: Request): Promise<string> {
   if (len > MAX_REQUEST_BYTES) {
     throw new Error("Payload too large");
   }
-  return await req.text();
+  // Content-Length is optional (chunked uploads), so measure what actually arrived.
+  const body = await req.text();
+  if (Buffer.byteLength(body, "utf8") > MAX_REQUEST_BYTES) {
+    throw new Error("Payload too large");
+  }
+  return body;
 }
 
 // ─── MIME types for static files ────────────────────────────────────────────
@@ -183,29 +223,58 @@ const MIME: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
+const PUBLIC_DIR = path.join(import.meta.dir, "public");
+
 function serveStatic(pathname: string): Response | null {
-  // Remove leading slash and guard against path traversal
-  const safe = pathname.replace(/^\/+/, "").replace(/\.\./g, "");
-  const filePath = `${import.meta.dir}/public/${safe}`;
-  const file = Bun.file(filePath);
-  const mimeKey = safe.slice(safe.lastIndexOf(".")) || ".html";
-  return new Response(file, {
+  let rel: string;
+  try {
+    rel = decodeURIComponent(pathname).replace(/^\/+/, "");
+  } catch {
+    return null;
+  }
+  // Resolve, then require the result to stay inside public/ and to exist.
+  const filePath = path.resolve(PUBLIC_DIR, rel);
+  if (rel.includes("\0") || !filePath.startsWith(PUBLIC_DIR + path.sep)) return null;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  const mimeKey = path.extname(filePath) || ".html";
+  return new Response(Bun.file(filePath), {
     headers: { "content-type": MIME[mimeKey] ?? "application/octet-stream" },
   });
 }
 
 // ─── Routing helpers ────────────────────────────────────────────────────────
 
+/** Session ids arrive percent-encoded in the path (they are not always UUIDs). */
+function decodeSegment(seg: string): string | null {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return null;
+  }
+}
+
 /** Match /sessions/<session_id>/events */
 function matchSessionEvents(pathname: string): string | null {
   const m = pathname.match(/^\/sessions\/([^/]+)\/events$/);
-  return m ? m[1] : null;
+  return m ? decodeSegment(m[1]) : null;
 }
 
 /** Match /sessions/<session_id>/stats */
 function matchSessionStats(pathname: string): string | null {
   const m = pathname.match(/^\/sessions\/([^/]+)\/stats$/);
-  return m ? m[1] : null;
+  return m ? decodeSegment(m[1]) : null;
+}
+
+/** Match /sessions/<session_id> */
+function matchSession(pathname: string): string | null {
+  const m = pathname.match(/^\/sessions\/([^/]+)$/);
+  return m ? decodeSegment(m[1]) : null;
 }
 
 // ─── Main handler ───────────────────────────────────────────────────────────
@@ -254,7 +323,7 @@ async function handle(req: Request): Promise<Response> {
   }
 
   if (pathname.match(/\.(js|css|svg|png|ico)$/)) {
-    return serveStatic(pathname.replace(/^\//, "")) ?? textResponse("not found", 404, "text/plain");
+    return serveStatic(pathname) ?? textResponse("not found", 404, "text/plain");
   }
 
   // ── Auth wall for everything else ──────────────────────────────────────
@@ -278,30 +347,40 @@ async function handle(req: Request): Promise<Response> {
       return jsonResponse({ error: "invalid JSON" }, 400);
     }
 
-    const events: ObsEvent[] = Array.isArray(parsed) ? parsed : [parsed];
-    const ingested: string[] = [];
+    const events: any[] = Array.isArray(parsed) ? parsed : [parsed];
     const rejected: string[] = [];
+    const reasons: Record<string, string> = {};
+    const accepted: ObsEvent[] = [];
 
-    for (const evt of events) {
-      if (!evt || typeof evt !== "object" || !evt.event_id || !evt.type) {
-        rejected.push(evt?.event_id ?? "unknown");
-        continue;
-      }
-      // Normalize defaults
-      evt.pool = evt.pool ?? "default";
-      evt.tags = evt.tags ?? [];
-      evt.seq = typeof evt.seq === "number" ? evt.seq : 0;
-      evt.cwd = evt.cwd ?? "";
+    const reject = (evt: any, reason: string) => {
+      const id = typeof evt?.event_id === "string" && evt.event_id ? evt.event_id : "unknown";
+      rejected.push(id);
+      reasons[id] = reason;
+    };
 
-      const ingestedId = ingestEvent(evt as ObsEvent);
-      if (ingestedId) {
-        ingested.push(ingestedId);
-      } else {
-        rejected.push(evt.event_id);
-      }
+    // One transaction per request: a batch is stored (and its sessions updated)
+    // atomically, and a storage error can no longer leave it half-ingested.
+    try {
+      db.transaction(() => {
+        for (const evt of events) {
+          const invalid = normalizeEvent(evt);
+          if (invalid) {
+            reject(evt, invalid);
+            continue;
+          }
+          if (ingestEvent(evt as ObsEvent)) accepted.push(evt as ObsEvent);
+          else reject(evt, "duplicate event_id or (session_id, seq)");
+        }
+      })();
+    } catch (err: any) {
+      console.error("[ingest] storage error:", err?.message ?? err);
+      return jsonResponse({ error: "failed to store events" }, 500);
     }
 
-    return jsonResponse({ ingested: ingested.length, rejected });
+    // Broadcast only after the transaction has committed.
+    for (const evt of accepted) broadcastEvent(evt);
+
+    return jsonResponse({ ingested: accepted.length, rejected, reasons });
   }
 
   // ── GET /sessions ──────────────────────────────────────────────────────
@@ -309,7 +388,7 @@ async function handle(req: Request): Promise<Response> {
     const pool = url.searchParams.get("pool") ?? "";
     const tag = url.searchParams.get("tag") ?? "";
     const since = url.searchParams.get("since") ?? "";
-    const limit = Math.min(parseInt(url.searchParams.get("limit") ?? "50", 10), 200);
+    const limit = intParam(url.searchParams.get("limit"), 50, 1, 200);
 
     try {
       const rows = q.listSessions.all({ $pool: pool, $tag: tag, $limit: limit }) as any[];
@@ -328,7 +407,7 @@ async function handle(req: Request): Promise<Response> {
   // ── GET /sessions/:session_id/events ───────────────────────────────────
   const sidEvents = matchSessionEvents(pathname);
   if (sidEvents && method === "GET") {
-    const limit = Math.min(parseInt(url.searchParams.get("limit") ?? "200", 10), 1000);
+    const limit = intParam(url.searchParams.get("limit"), 200, 1, 1000);
     const beforeSeq = url.searchParams.get("before_seq");
     const sinceSeq = url.searchParams.get("since_seq");
     const type = url.searchParams.get("type") ?? "";
@@ -339,7 +418,7 @@ async function handle(req: Request): Promise<Response> {
         const rows = q.getSessionEventsSince.all({
           $session_id: sidEvents,
           $limit: limit,
-          $since_seq: parseInt(sinceSeq, 10),
+          $since_seq: intParam(sinceSeq, -1, -1, Number.MAX_SAFE_INTEGER),
           $type: type,
         }) as any[];
         return jsonResponse({ events: rows.map(rowToEvent) });
@@ -348,7 +427,7 @@ async function handle(req: Request): Promise<Response> {
       const rows = q.getSessionEvents.all({
         $session_id: sidEvents,
         $limit: limit,
-        $before_seq: beforeSeq ? parseInt(beforeSeq, 10) : null,
+        $before_seq: beforeSeq ? intParam(beforeSeq, Number.MAX_SAFE_INTEGER, 0, Number.MAX_SAFE_INTEGER) : null,
         $type: type,
       }) as any[];
 
@@ -372,10 +451,25 @@ async function handle(req: Request): Promise<Response> {
         input_tokens: row.input_tokens ?? 0,
         output_tokens: row.output_tokens ?? 0,
         total_cost: row.total_cost ?? 0,
+        cache_read_tokens: row.cache_read_tokens ?? 0,
+        cache_write_tokens: row.cache_write_tokens ?? 0,
         error_count: row.error_count ?? 0,
+        max_seq: (q.maxSeq.get({ $session_id: sidStats }) as any)?.max_seq ?? -1,
         latest_input: ctx?.latest_input ?? null,
         latest_ts: ctx?.latest_ts ?? null,
       });
+    } catch (err: any) {
+      return jsonResponse({ error: err.message }, 500);
+    }
+  }
+
+  // ── GET /sessions/:session_id ──────────────────────────────────────────
+  const sidOne = matchSession(pathname);
+  if (sidOne && method === "GET") {
+    try {
+      const row = q.getSession.get({ $session_id: sidOne }) as any;
+      if (!row) return jsonResponse({ error: "session not found" }, 404);
+      return jsonResponse({ session: rowToSession(row) });
     } catch (err: any) {
       return jsonResponse({ error: err.message }, 500);
     }
@@ -421,7 +515,16 @@ async function handle(req: Request): Promise<Response> {
 Bun.serve({
   port: PORT,
   hostname: HOST,
+  // Bun closes idle connections after 10 s by default; SSE heartbeats are 15 s apart.
+  idleTimeout: 255,
+  maxRequestBodySize: MAX_REQUEST_BYTES,
+  // Never fall through to Bun's HTML error page (it prints source and stack).
+  development: false,
   fetch: handle,
+  error(err) {
+    console.error("[server] unhandled error:", err?.message ?? err);
+    return jsonResponse({ error: "internal server error" }, 500);
+  },
 });
 
 console.log(`  Listening on http://${HOST}:${PORT}`);

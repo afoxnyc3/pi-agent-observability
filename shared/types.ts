@@ -278,6 +278,8 @@ export interface IngestResponse {
   ingested: number;
   /** event_ids that were rejected (duplicate or invalid). Empty on full success. */
   rejected: string[];
+  /** Why each rejected event_id was refused (validation error or duplicate). */
+  reasons?: Record<string, string>;
 }
 
 export interface SessionSummary {

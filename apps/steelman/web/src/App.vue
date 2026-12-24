@@ -36,6 +36,11 @@ const selectedArtifact = computed(() => {
   return artifacts.value.find((a) => a.ref === selectedRef.value) ?? artifacts.value[artifacts.value.length - 1];
 });
 
+async function readError(res: Response): Promise<string> {
+  const body = await res.text().catch(() => "");
+  try { return JSON.parse(body).error || body; } catch { return body || `Request failed (${res.status})`; }
+}
+
 async function startRun() {
   const text = thesis.value.trim();
   if (!text || busy.value) return;
@@ -43,33 +48,55 @@ async function startRun() {
   error.value = "";
   selectedRef.value = null;
   status.value = "starting";
-  const res = await fetch("/api/runs", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ thesis: text }),
-  });
-  if (!res.ok) {
-    error.value = await res.text();
-    status.value = "error";
-    return;
+  try {
+    const res = await fetch("/api/runs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ thesis: text }),
+    });
+    if (!res.ok) throw new Error(await readError(res));
+    const data = await res.json();
+    run.value = data.run;
+    status.value = data.run.status;
+    openStream(data.run.id);
+  } catch (err: any) {
+    // Network failure or a refused request: say so and hand the form back.
+    error.value = `Could not start the run: ${err?.message || err}`;
+    status.value = "idle";
   }
-  const data = await res.json();
-  run.value = data.run;
-  status.value = data.run.status;
-  openStream(data.run.id);
 }
 
 async function sendFollowup() {
   const text = followup.value.trim();
   if (!text || !run.value || busy.value) return;
+  const previous = status.value;
   followup.value = "";
+  error.value = "";
   status.value = "running";
-  const res = await fetch(`/api/runs/${run.value.id}/messages`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ message: text }),
-  });
-  if (!res.ok) error.value = await res.text();
+  try {
+    const res = await fetch(`/api/runs/${run.value.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: text }),
+    });
+    if (!res.ok) throw new Error(await readError(res));
+  } catch (err: any) {
+    // Nothing was sent: put the question back and stop showing "running",
+    // otherwise the input stays disabled with no way forward.
+    error.value = `Your follow-up was not sent: ${err?.message || err}`;
+    followup.value = text;
+    status.value = run.value?.status && run.value.status !== "running" ? run.value.status : previous;
+  }
+}
+
+// Leave the current run and return to the thesis form.
+function newThesis() {
+  closeStream();
+  run.value = null;
+  status.value = "idle";
+  error.value = "";
+  followup.value = "";
+  selectedRef.value = null;
 }
 
 function openStream(id: string) {
@@ -78,6 +105,7 @@ function openStream(id: string) {
     const evt = JSON.parse((msg as MessageEvent).data);
     run.value = evt.run;
     status.value = evt.run.status;
+    error.value = ""; // a fresh snapshot means the stream is healthy again
     if (!selectedRef.value && evt.run.artifacts?.length) selectedRef.value = evt.run.artifacts.at(-1).ref;
   });
   es.addEventListener("status", (msg) => {
@@ -117,9 +145,25 @@ function openStream(id: string) {
     const m = run.value?.chat.find((x) => x.id === evt.id);
     if (m) m.references = evt.references;
   });
+  es.addEventListener("obs", (msg) => {
+    const evt = JSON.parse((msg as MessageEvent).data);
+    if (!run.value) return;
+    if (evt.obsUrl) run.value.obsUrl = evt.obsUrl;
+    if (evt.piSessionId) run.value.piSessionId = evt.piSessionId;
+  });
   es.addEventListener("error", (msg) => {
-    try { error.value = JSON.parse((msg as MessageEvent).data).message || "stream error"; }
-    catch { error.value = "stream error"; }
+    const data = (msg as MessageEvent).data;
+    if (typeof data === "string") {
+      // An error reported by the server. Failures that end the run are also
+      // written into the chat; do not show the same text twice.
+      let message = "The agent reported an error.";
+      try { message = JSON.parse(data).message || message; } catch { /* keep default */ }
+      if (!run.value?.chat.some((m) => m.role === "system" && m.text === message)) error.value = message;
+      return;
+    }
+    // A transport error. EventSource reconnects by itself and the next
+    // snapshot clears this; only a run that is still going needs the notice.
+    if (busy.value) error.value = "Connection to the server was interrupted. Reconnecting…";
   });
 }
 
@@ -289,6 +333,8 @@ function capitalize(s: string) {
         <div class="run-strip">
           <span :class="['status', status]">{{ status }}</span>
           <span v-if="run.piSessionId">pi {{ run.piSessionId.slice(0, 8) }}</span>
+          <a v-if="run.obsUrl" class="obs-link" :href="run.obsUrl" target="_blank" rel="noopener noreferrer" title="Open this run in the observability dashboard">Agent trace ↗</a>
+          <button type="button" class="new-thesis" :disabled="busy" @click="newThesis">New thesis</button>
         </div>
 
         <div class="artifact-tabs" v-if="artifacts.length">

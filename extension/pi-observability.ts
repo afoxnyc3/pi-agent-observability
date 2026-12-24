@@ -31,6 +31,8 @@ import {
 
 // ━━ Module-scope state ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 let seqCounter = 0;
+/** Events per POST. Shrinks temporarily when the server answers 413. */
+const MAX_BATCH = 50;
 
 // ━━ Helper functions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -73,6 +75,29 @@ async function probeServer(url: string): Promise<boolean> {
     return res.ok;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Highest seq the server already holds for this session, or -1 for a session
+// it has never seen (or when it cannot be reached). A pi session keeps its id
+// across `--continue` / `--resume` / `/reload`, while this module starts over;
+// restarting seq at 0 there makes every new event collide with the server's
+// (session_id, seq) UNIQUE index and be dropped as a "duplicate".
+async function fetchMaxSeq(url: string, token: string, sessionId: string): Promise<number> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch(`${url.replace(/\/+$/, "")}/sessions/${encodeURIComponent(sessionId)}/stats`, {
+      signal: controller.signal,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) return -1;
+    const body: any = await res.json();
+    return Number.isInteger(body?.max_seq) ? body.max_seq : -1;
+  } catch {
+    return -1;
   } finally {
     clearTimeout(timer);
   }
@@ -252,7 +277,9 @@ class EventQueue {
   private flushTimer: NodeJS.Timeout | null = null;
   private backoffMs = 250;
   private maxBackoffMs = 5000;
-  private isFlushing = false;
+  private inFlight: Promise<boolean> | null = null;
+  private stopping = false;
+  private batchSize = MAX_BATCH;
   private consecutiveFailures = 0;
   private droppedEventsCount = 0;
   private getNextSeq: () => number;
@@ -262,9 +289,11 @@ class EventQueue {
     private token: string,
     private pi: ExtensionAPI,
     private onPostFailed: (err: any) => void,
-    getNextSeq: () => number
+    getNextSeq: () => number,
+    private onRejected: (count: number, firstReason?: string) => void = () => {}
   ) {
     this.getNextSeq = getNextSeq;
+    this.serverUrl = serverUrl.replace(/\/+$/, "");
   }
 
   public push(event: any) {
@@ -278,7 +307,7 @@ class EventQueue {
     }
     this.queue.push(event);
 
-    if (this.queue.length >= 50) {
+    if (this.queue.length >= MAX_BATCH) {
       void this.flush();
     } else {
       this.scheduleFlush();
@@ -286,18 +315,26 @@ class EventQueue {
   }
 
   private createOverflowErrorEvent(sessionId: string, cwd: string, pool: string, tags: string[]): any {
+    return this.createErrorEvent(
+      { session_id: sessionId, cwd, pool, tags },
+      "Extension event queue overflowed. Oldest events dropped.",
+      "extension-queue",
+    );
+  }
+
+  private createErrorEvent(like: any, message: string, where: string): any {
     return {
       event_id: crypto.randomUUID(),
       ts: new Date().toISOString(),
       type: "error",
-      session_id: sessionId,
-      cwd: cwd,
-      pool: pool,
-      tags: tags,
-      payload: {
-        message: "Extension event queue overflowed. Oldest events dropped.",
-        where: "extension-queue",
-      },
+      session_id: like?.session_id,
+      cwd: like?.cwd,
+      agent_name: like?.agent_name,
+      pool: like?.pool,
+      tags: like?.tags,
+      provider: like?.provider,
+      model: like?.model,
+      payload: { message, where },
       // Allocate a real monotonic seq instead of -1 (which would collide on the
       // server's (session_id, seq) UNIQUE index if overflow recurs).
       seq: this.getNextSeq(),
@@ -312,11 +349,22 @@ class EventQueue {
     }, this.backoffMs);
   }
 
-  public async flush() {
-    if (this.isFlushing || this.queue.length === 0) return;
-    this.isFlushing = true;
+  /**
+   * Send one batch. Returns true when the queue made progress (events were
+   * delivered or a permanently undeliverable one was dropped).
+   */
+  public async flush(): Promise<boolean> {
+    if (this.queue.length === 0) return false;
+    if (this.inFlight) return this.inFlight;
+    this.inFlight = this.flushOnce().finally(() => {
+      this.inFlight = null;
+      if (this.queue.length > 0 && !this.stopping) this.scheduleFlush();
+    });
+    return this.inFlight;
+  }
 
-    const batch = this.queue.slice(0, 50);
+  private async flushOnce(): Promise<boolean> {
+    const batch = this.queue.slice(0, this.batchSize);
 
     try {
       const headers: Record<string, string> = {
@@ -332,6 +380,22 @@ class EventQueue {
         body: JSON.stringify(batch),
       });
 
+      if (response.status === 413) {
+        // The request is too large for the server. Retrying the same batch can
+        // never succeed and would block every later event behind it, so shrink
+        // the batch; a single event that is still too large is dropped (and the
+        // drop is recorded as an error event so it is visible in the UI).
+        if (batch.length > 1) {
+          this.batchSize = Math.max(1, Math.floor(batch.length / 2));
+          return true;
+        }
+        const dropped = this.queue.shift();
+        this.batchSize = MAX_BATCH;
+        this.onPostFailed(new Error(`event too large for server, dropped: ${dropped?.type}`));
+        this.queue.unshift(this.createErrorEvent(dropped, `Dropped oversized ${dropped?.type} event (server returned 413).`, "extension-queue"));
+        return true;
+      }
+
       if (!response.ok) {
         throw new Error(`HTTP error ${response.status}: ${response.statusText}`);
       }
@@ -341,26 +405,47 @@ class EventQueue {
       this.consecutiveFailures = 0;
       this.backoffMs = 250;
       this.droppedEventsCount = 0;
+      if (this.batchSize < MAX_BATCH) this.batchSize = Math.min(MAX_BATCH, this.batchSize * 2);
+
+      // A 200 can still refuse individual events (validation error, or a seq
+      // already used). Surface that instead of losing telemetry silently.
+      try {
+        const body: any = await response.json();
+        if (Array.isArray(body?.rejected) && body.rejected.length > 0) {
+          this.onRejected(body.rejected.length, body.reasons?.[body.rejected[0]]);
+        }
+      } catch { /* older servers / non-JSON body */ }
+      return true;
     } catch (err) {
       this.consecutiveFailures++;
       this.onPostFailed(err);
       this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
-    } finally {
-      this.isFlushing = false;
-      if (this.queue.length > 0) {
-        this.scheduleFlush();
-      }
+      return false;
     }
   }
 
-  public async stop() {
+  /**
+   * Drain the queue before the process exits. One flush is not enough: it
+   * sends at most one batch, and returns immediately if a flush is already in
+   * flight — in both cases the tail of the session (including
+   * session_shutdown) was lost when pi exited right after, as `pi -p` does.
+   * Bounded so a dead server can never hang shutdown.
+   */
+  public async stop(deadlineMs = 5000) {
+    this.stopping = true;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.queue.length > 0) {
-      await this.flush();
+    const deadline = Date.now() + deadlineMs;
+    let failures = 0;
+    while (this.queue.length > 0 && Date.now() < deadline) {
+      const progressed = await this.flush();
+      if (progressed) { failures = 0; continue; }
+      if (++failures >= 3) break;
+      await new Promise((r) => setTimeout(r, 150));
     }
+    this.stopping = false;
   }
 }
 
@@ -458,8 +543,12 @@ export default function (pi: ExtensionAPI) {
       tags = process.env.OBS_TAG.split(",").map(t => t.trim()).filter(Boolean);
     }
 
-    // 3. Reset seq counter + boot-snapshot gate
-    seqCounter = 0;
+    // 3. Seed the seq counter + reset the boot-snapshot gate. A brand-new
+    // session starts at 0; a resumed/reloaded one continues after what the
+    // server already stored.
+    const sessionId = ctx.sessionManager.getSessionId();
+    const storedMaxSeq = await fetchMaxSeq(serverUrl, token, sessionId);
+    seqCounter = storedMaxSeq + 1;
     bootSnapshotEmitted = false;
 
     // 4. Initialize Queue Manager
@@ -470,7 +559,10 @@ export default function (pi: ExtensionAPI) {
       (err) => {
         logObs("post_failed", { error: err?.message || String(err) });
       },
-      () => seqCounter++
+      () => seqCounter++,
+      (count, firstReason) => {
+        logObs("events_rejected", { count, reason: firstReason });
+      }
     );
 
     if (!token) {
@@ -503,7 +595,7 @@ export default function (pi: ExtensionAPI) {
 
     // 5. Initialize session info
     sessionInfo = {
-      sessionId: ctx.sessionManager.getSessionId(),
+      sessionId,
       sessionFile: ctx.sessionManager.getSessionFile(),
       cwd: ctx.cwd,
       agentName: name,
@@ -514,7 +606,7 @@ export default function (pi: ExtensionAPI) {
     };
 
     // 6. Log boot
-    logObs("obs boot", { serverUrl, pool, tags, agentName: name });
+    logObs("obs boot", { serverUrl, pool, tags, agentName: name, first_seq: seqCounter });
 
     // 7. Emit session_start event
     const startPayload: SessionStartPayload = {
