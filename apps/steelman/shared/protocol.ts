@@ -19,7 +19,7 @@ export interface Artifact {
   title: string;
   summary?: string;
   /** Shape depends on `kind`; interpreted by the renderer for that kind. */
-  data?: any;
+  data?: unknown;
   markdown?: string;
   html?: string;
   createdAt: string;
