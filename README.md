@@ -102,7 +102,7 @@ Three components, one wire format, one canonical event store:
    - Emits canonical `ObsEvent` envelopes defined in `shared/types.ts`.
    - Batches up to 50 events, applies backpressure when the queue overflows, retries on transient HTTP failure.
 
-2. **Bun + SQLite observability server**: `apps/observability/server.ts`, `apps/observability/db.ts`
+2. **Bun + SQLite observability server**: `apps/observability/server.ts` (boot), `apps/observability/app.ts` (HTTP + SSE), `apps/observability/db.ts` (store)
    - `POST /events`: idempotent ingest (`INSERT OR IGNORE`, `(session_id, seq)` unique index).
    - SQLite via `bun:sqlite`, WAL mode, zero migrations.
    - REST + Server-Sent Events. UI clients subscribe live and resync on reconnect.
@@ -131,7 +131,7 @@ Each view answers a different question. Switch with the top-right toggle; the UR
 | **Swimlane** | How do these N sessions compare, turn-by-turn? | One sticky lane per session, identical row format, lanes scroll independently | Comparing a fleet, watching a swarm, A/B-ing two prompts side by side |
 | **Race** | Who finished which step first, and what did they actually do at that step? | Horizontal lanes with turn boundaries as vertical ticks, events as arrows along the lane | Benchmarking, post-mortem, showing off |
 
-All three views consume the same SSE stream from `server.ts`. The same `ObsEvent` rows render in all three, with no schema fanout.
+All three views consume the same SSE stream from the server (`app.ts`). The same `ObsEvent` rows render in all three, with no schema fanout.
 
 ---
 
@@ -179,12 +179,14 @@ One thing the opaque payload buys you that a Pi transcript will never give you: 
 │   └── validate-swimlane.ts          # observability/UI regression suite
 ├── apps/
 │   ├── observability/                # Bun HTTP + SSE + SQLite server + static UI
-│   │   ├── server.ts                 # Bun HTTP + SSE + static UI server
-│   │   ├── db.ts                     # SQLite schema + prepared queries
+│   │   ├── server.ts                 # entry point: env config, store, Bun.serve
+│   │   ├── app.ts                    # createApp(): HTTP routes + SSE + static UI
+│   │   ├── db.ts                     # openStore(): SQLite schema + typed event store
 │   │   └── public/                   # index.html · app.js · swimlane.js · race.js
 │   └── steelman/                     # product-agent demo (see below)
 │       ├── extension/steelman-product.ts
-│       ├── server/src/server.ts
+│       ├── shared/protocol.ts        # product wire contract (server · extension · web)
+│       ├── server/src/               # server.ts (HTTP) · runs.ts · pi-agent.ts · config.ts
 │       ├── web/src/App.vue
 │       └── scripts/validate-steelman.ts
 ├── docs/                             # SPEC, V2/V3 status docs

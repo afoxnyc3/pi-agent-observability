@@ -8,7 +8,8 @@ The product is an **Investment Steelman Agent**: give it an investment thesis an
 
 ```txt
 apps/steelman/
-├── server/                 Bun API + SSE + Pi RPC process manager
+├── shared/protocol.ts      wire contract shared by server, extension, and web
+├── server/                 Bun API + SSE (server.ts, runs.ts) + Pi RPC process manager (pi-agent.ts)
 ├── web/                    Vite Vue-TS product UI
 ├── extension/              Pi product extension: research + artifact tools
 ├── scripts/                validation helpers
