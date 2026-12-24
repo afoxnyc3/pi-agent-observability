@@ -5,10 +5,9 @@
  * Serves static UI from apps/observability/public/.
  */
 
-import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import * as fs from "node:fs";
-import { createDb, prepare, toRow, toSessionRow, rowToSession, rowToEvent } from "./db.js";
+import { openStore } from "./db.js";
 import { MAX_REQUEST_BYTES } from "../../shared/types.js";
 import type { ObsEvent } from "../../shared/types.js";
 
@@ -33,8 +32,7 @@ const OPEN_URL = `http://${HOST}:${PORT}/?token=${encodeURIComponent(AUTH_TOKEN)
 
 // ─── Init ───────────────────────────────────────────────────────────────────
 
-const db: Database = createDb(DB_PATH);
-const q = prepare(db);
+const store = openStore(DB_PATH);
 const startTime = Date.now();
 
 console.log(`\n  pi-observability server v${VERSION}`);
@@ -140,25 +138,13 @@ function checkAuth(req: Request): boolean {
 }
 
 /**
- * Ingest a single event: insert into DB, upsert session, broadcast to SSE.
+ * Ingest a single event: persist it, then broadcast to SSE if it was new.
  * Returns the event_id if ingested, null if duplicate.
  */
 function ingestEvent(event: ObsEvent): string | null {
-  const row = toRow(event);
-  const result = q.insertEvent.run(row);
-  const isNew = result.changes > 0;
-
-  if (isNew) {
-    q.upsertSession.run(toSessionRow(event));
-  } else {
-    q.upsertSessionNoBump.run(toSessionRow(event));
-  }
-
-  if (isNew) {
-    broadcastEvent(event);
-  }
-
-  return isNew ? event.event_id : null;
+  if (!store.ingest(event)) return null;
+  broadcastEvent(event);
+  return event.event_id;
 }
 
 // ─── Request body reader with size cap ─────────────────────────────────────
@@ -232,13 +218,13 @@ async function handle(req: Request): Promise<Response> {
     if (method !== "GET") return jsonResponse({ error: "method not allowed" }, 405);
 
     try {
-      const totals = q.countTotals.get() as any;
+      const totals = store.totals();
       return jsonResponse({
         ok: true,
         version: VERSION,
         uptime_s: Math.round((Date.now() - startTime) / 1000),
-        events_total: totals.events_total ?? 0,
-        sessions_total: totals.sessions_total ?? 0,
+        events_total: totals.events_total,
+        sessions_total: totals.sessions_total,
       });
     } catch (err: any) {
       return jsonResponse({ ok: false, error: err.message }, 500);
@@ -312,12 +298,10 @@ async function handle(req: Request): Promise<Response> {
     const limit = Math.min(parseInt(url.searchParams.get("limit") ?? "50", 10), 200);
 
     try {
-      const rows = q.listSessions.all({ $pool: pool, $tag: tag, $limit: limit }) as any[];
-
       // Filter by `since` in application code (optional low-frequency filter)
-      const sessions = rows
-        .filter((r) => !since || r.last_ts >= since)
-        .map(rowToSession);
+      const sessions = store
+        .listSessions({ pool, tag, limit })
+        .filter((s) => !since || s.last_ts >= since);
 
       return jsonResponse({ sessions });
     } catch (err: any) {
@@ -334,27 +318,9 @@ async function handle(req: Request): Promise<Response> {
     const type = url.searchParams.get("type") ?? "";
 
     try {
-      if (sinceSeq !== null) {
-        // Forward resync: seq > since_seq, ascending
-        const rows = q.getSessionEventsSince.all({
-          $session_id: sidEvents,
-          $limit: limit,
-          $since_seq: parseInt(sinceSeq, 10),
-          $type: type,
-        }) as any[];
-        return jsonResponse({ events: rows.map(rowToEvent) });
-      }
-
-      const rows = q.getSessionEvents.all({
-        $session_id: sidEvents,
-        $limit: limit,
-        $before_seq: beforeSeq ? parseInt(beforeSeq, 10) : null,
-        $type: type,
-      }) as any[];
-
-      const events = rows.map(rowToEvent);
-      // Return in ascending seq order for display
-      events.reverse();
+      const events = sinceSeq !== null
+        ? store.eventsSince(sidEvents, { sinceSeq: parseInt(sinceSeq, 10), type, limit })
+        : store.eventsBefore(sidEvents, { beforeSeq: beforeSeq ? parseInt(beforeSeq, 10) : null, type, limit });
       return jsonResponse({ events });
     } catch (err: any) {
       return jsonResponse({ error: err.message }, 500);
@@ -365,17 +331,7 @@ async function handle(req: Request): Promise<Response> {
   const sidStats = matchSessionStats(pathname);
   if (sidStats && method === "GET") {
     try {
-      const row = q.getSessionStats.get({ $session_id: sidStats }) as any;
-      const ctx = q.getSessionContext.get({ $session_id: sidStats }) as any;
-      return jsonResponse({
-        total_tokens: row.total_tokens ?? 0,
-        input_tokens: row.input_tokens ?? 0,
-        output_tokens: row.output_tokens ?? 0,
-        total_cost: row.total_cost ?? 0,
-        error_count: row.error_count ?? 0,
-        latest_input: ctx?.latest_input ?? null,
-        latest_ts: ctx?.latest_ts ?? null,
-      });
+      return jsonResponse(store.sessionStats(sidStats));
     } catch (err: any) {
       return jsonResponse({ error: err.message }, 500);
     }
