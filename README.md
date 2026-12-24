@@ -205,6 +205,7 @@ just steelman-server           # boot only the Steelman backend (real Pi RPC mod
 just steelman-web              # boot only the Vite frontend
 just agent                     # interactive Pi agent with the observability extension attached
 just backup                    # timestamped backup of db/obs.db
+just test                      # regression suite (API, extension, Steelman, browser UI)
 just validate-steelman         # validation run for the Steelman backend
 just specping                  # ping the /spec skill (smoke test)
 just htmlping                  # same for /htmlspec

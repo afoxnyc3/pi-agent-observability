@@ -50,11 +50,13 @@ CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 export interface PreparedQueries {
   insertEvent: ReturnType<Database["query"]>;
   upsertSession: ReturnType<Database["query"]>;
-  upsertSessionNoBump: ReturnType<Database["query"]>;
   listSessions: ReturnType<Database["query"]>;
   getSessionEvents: ReturnType<Database["query"]>;
   getSessionEventsSince: ReturnType<Database["query"]>;
   getSessionStats: ReturnType<Database["query"]>;
+  getSessionContext: ReturnType<Database["query"]>;
+  getSession: ReturnType<Database["query"]>;
+  maxSeq: ReturnType<Database["query"]>;
   countTotals: ReturnType<Database["query"]>;
 }
 
@@ -106,31 +108,6 @@ export function prepare(db: Database): PreparedQueries {
       )
   `);
 
-  // ── Upsert session without bumping event_count (duplicate events) ──────
-  const upsertSessionNoBump = db.query(`
-    INSERT INTO sessions
-      (session_id, pool, agent_name, cwd, session_file, provider, model, first_ts, last_ts, event_count, tags_json)
-    VALUES
-      ($session_id, $pool, $agent_name, $cwd, $session_file, $provider, $model, $ts, $ts, 1, $tags_json)
-    ON CONFLICT(session_id) DO UPDATE SET
-      pool         = COALESCE(excluded.pool,         sessions.pool),
-      agent_name   = COALESCE(excluded.agent_name,   sessions.agent_name),
-      cwd          = COALESCE(excluded.cwd,          sessions.cwd),
-      session_file = COALESCE(excluded.session_file, sessions.session_file),
-      provider     = COALESCE(excluded.provider,     sessions.provider),
-      model        = COALESCE(excluded.model,        sessions.model),
-      first_ts     = COALESCE(sessions.first_ts,     excluded.last_ts),
-      last_ts      = MAX(excluded.last_ts,           sessions.last_ts),
-      tags_json    = (
-        SELECT json_group_array(DISTINCT value)
-        FROM (
-          SELECT value FROM json_each(sessions.tags_json)
-          UNION
-          SELECT value FROM json_each(excluded.tags_json)
-        )
-      )
-  `);
-
   // ── List sessions (with optional pool/tag/since/limit filters) ──────────
   const listSessions = db.query(`
     SELECT
@@ -143,7 +120,8 @@ export function prepare(db: Database): PreparedQueries {
       first_ts, last_ts, event_count,
       tags_json
     FROM sessions
-    WHERE ($pool = '' OR pool = $pool)
+    WHERE session_id IS NOT NULL AND session_id != ''
+      AND ($pool = '' OR pool = $pool)
       AND ($tag = '' OR EXISTS (
         SELECT 1 FROM json_each(tags_json) WHERE value = $tag
       ))
@@ -151,17 +129,41 @@ export function prepare(db: Database): PreparedQueries {
     LIMIT $limit
   `);
 
+  // ── One session by id (deep links to sessions outside the list window) ──
+  const getSession = db.query(`
+    SELECT
+      session_id, pool,
+      COALESCE(agent_name, '') AS agent_name,
+      COALESCE(cwd, '') AS cwd,
+      COALESCE(session_file, '') AS session_file,
+      COALESCE(provider, '') AS provider,
+      COALESCE(model, '') AS model,
+      first_ts, last_ts, event_count,
+      tags_json
+    FROM sessions
+    WHERE session_id = $session_id
+  `);
+
+  // ── Highest stored seq for a session (-1 when the session is unknown) ───
+  // The extension seeds its counter from this when a pi session is resumed or
+  // reloaded, so new events never collide with the (session_id, seq) index.
+  const maxSeq = db.query(`
+    SELECT COALESCE(MAX(seq), -1) AS max_seq FROM events WHERE session_id = $session_id
+  `);
+
   // ── Get events for a session (backward pagination) ─────────────────────
   // before_seq: return events with seq < before_seq ordered DESC.
   // When before_seq IS NULL, return latest events up to $limit.
   const getSessionEvents = db.query(`
     SELECT
-      event_id, session_id, seq, ts, type, pool, tags_json, payload_json, provider, model
-    FROM events
-    WHERE session_id = $session_id
-      AND ($type = '' OR type = $type)
-      AND ($before_seq IS NULL OR seq < $before_seq)
-    ORDER BY seq DESC
+      e.event_id, e.session_id, e.seq, e.ts, e.type, e.pool, e.tags_json, e.payload_json, e.provider, e.model,
+      s.cwd AS cwd, s.agent_name AS agent_name, s.session_file AS session_file
+    FROM events e
+    LEFT JOIN sessions s ON s.session_id = e.session_id
+    WHERE e.session_id = $session_id
+      AND ($type = '' OR e.type = $type)
+      AND ($before_seq IS NULL OR e.seq < $before_seq)
+    ORDER BY e.seq DESC
     LIMIT $limit
   `);
 
@@ -169,12 +171,14 @@ export function prepare(db: Database): PreparedQueries {
   // since_seq: return events with seq > since_seq ordered ASC.
   const getSessionEventsSince = db.query(`
     SELECT
-      event_id, session_id, seq, ts, type, pool, tags_json, payload_json, provider, model
-    FROM events
-    WHERE session_id = $session_id
-      AND seq > $since_seq
-      AND ($type = '' OR type = $type)
-    ORDER BY seq ASC
+      e.event_id, e.session_id, e.seq, e.ts, e.type, e.pool, e.tags_json, e.payload_json, e.provider, e.model,
+      s.cwd AS cwd, s.agent_name AS agent_name, s.session_file AS session_file
+    FROM events e
+    LEFT JOIN sessions s ON s.session_id = e.session_id
+    WHERE e.session_id = $session_id
+      AND e.seq > $since_seq
+      AND ($type = '' OR e.type = $type)
+    ORDER BY e.seq ASC
     LIMIT $limit
   `);
 
@@ -185,6 +189,8 @@ export function prepare(db: Database): PreparedQueries {
       COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.input') ELSE 0 END), 0)        AS input_tokens,
       COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.output') ELSE 0 END), 0)       AS output_tokens,
       COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.cost_total') ELSE 0 END), 0)   AS total_cost,
+      COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.cache_read') ELSE 0 END), 0)   AS cache_read_tokens,
+      COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.cache_write') ELSE 0 END), 0)  AS cache_write_tokens,
       COALESCE(SUM(CASE WHEN type = 'error' THEN 1 ELSE 0 END), 0) AS error_count
     FROM events
     WHERE session_id = $session_id
@@ -234,12 +240,13 @@ export function prepare(db: Database): PreparedQueries {
   return {
     insertEvent,
     upsertSession,
-    upsertSessionNoBump,
     listSessions,
     getSessionEvents,
     getSessionEventsSince,
     getSessionStats,
     getSessionContext,
+    getSession,
+    maxSeq,
     countTotals,
   };
 }
@@ -282,6 +289,7 @@ export function rowToSession(row: any): SessionSummary {
   } catch {
     tags = [];
   }
+  if (!Array.isArray(tags)) tags = [];
   return {
     session_id: row.session_id,
     pool: row.pool,
@@ -304,6 +312,7 @@ export function rowToEvent(row: any): ObsEvent {
   } catch {
     tags = [];
   }
+  if (!Array.isArray(tags)) tags = [];
   let payload: unknown = {};
   try {
     payload = JSON.parse(row.payload_json ?? "{}");
@@ -315,7 +324,9 @@ export function rowToEvent(row: any): ObsEvent {
     ts: row.ts,
     type: row.type,
     session_id: row.session_id,
+    session_file: row.session_file || undefined,
     cwd: row.cwd ?? "",
+    agent_name: row.agent_name || undefined,
     pool: row.pool,
     tags,
     provider: row.provider ?? undefined,

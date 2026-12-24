@@ -6,12 +6,13 @@
 # with $OBS_AUTH_TOKEN as its bearer token.
 #
 # Usage:
-#   OBS_AUTH_TOKEN=dev bun --cwd apps/observability start &
-#   OBS_AUTH_TOKEN=dev bash scripts/smoke-server.sh
+#   OBS_AUTH_TOKEN=devtoken bun --cwd apps/observability start &
+#   OBS_AUTH_TOKEN=devtoken bash scripts/smoke-server.sh
 set -euo pipefail
 
 URL="${OBS_SERVER_URL:-http://127.0.0.1:43190}"
-TOK="${OBS_AUTH_TOKEN:-dev}"
+# Same default as the justfile (`just obs`), so the two work together out of the box.
+TOK="${OBS_AUTH_TOKEN:-devtoken}"
 H=(-H "Authorization: Bearer ${TOK}" -H "Content-Type: application/json")
 
 fail() { echo "✗ $*" >&2; exit 1; }

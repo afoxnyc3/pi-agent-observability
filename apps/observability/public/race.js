@@ -10,7 +10,7 @@ const O = window.OBS;
 const {
   summaryFor, summaryClass, renderDetailHTML, fmtTs, trunc, shortId,
   fetchSessionEvents, renderSessions, apiUrl, authHeaders, fmtRel, fmtTokens,
-  saveURLState, escapeHtml, toolNamePillHTML
+  saveURLState, escapeHtml, toolNamePillHTML, typePillHTML, mergeEvents
 } = O;
 
 const TRACKS = new Map();
@@ -106,7 +106,7 @@ window.__raceAutoAddChange = function(val) { autoAddRaceTracks = val; };
 window.__raceStatsUpdate = function(sid, stats) {
   const track = TRACKS.get(sid);
   if (!track) return;
-  track.costStr = `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
+  track.costStr = `$${(stats.total_cost ?? 0).toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
   renderTrack(sid);
 };
 
@@ -123,7 +123,7 @@ function createTrack(sid) {
   raceContainer.appendChild(el);
 
   const stats = STATE.sessionStats[sid];
-  const costStr = stats ? `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk` : "";
+  const costStr = stats ? `$${(stats.total_cost ?? 0).toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk` : "";
   TRACKS.set(sid, { session: sess, events: [], lastSeq: -1, el, costStr, activeGroupKey: null });
   updateEmpty();
   loadTrackEvents(sid);
@@ -143,8 +143,10 @@ async function loadTrackEvents(sid) {
   const track = TRACKS.get(sid);
   if (!track) return;
   const events = await fetchSessionEvents(sid);
-  if (!TRACKS.has(sid)) return;
-  track.events = events || [];
+  if (TRACKS.get(sid) !== track) return;
+  // Merge with anything the live stream delivered while this was loading.
+  track.events = mergeEvents(events, track.events);
+  track.loaded = true;
   track.lastSeq = track.events.length ? track.events[track.events.length - 1].seq : -1;
   renderTrack(sid);
   maybeRestoreInspector(track);
@@ -155,13 +157,9 @@ async function resyncAllTracks() {
   for (const [sid, track] of TRACKS) {
     if (track.lastSeq >= 0) {
       ps.push(fetchSessionEvents(sid, track.lastSeq).then(events => {
-        if (!events?.length) return;
-        for (const evt of events) {
-          if (evt.seq > track.lastSeq) {
-            track.events.push(evt);
-            track.lastSeq = evt.seq;
-          }
-        }
+        if (TRACKS.get(sid) !== track || !events?.length) return;
+        track.events = mergeEvents(track.events, events);
+        track.lastSeq = track.events[track.events.length - 1].seq;
         renderTrack(sid);
         maybeRestoreInspector(track);
       }));
@@ -172,13 +170,15 @@ async function resyncAllTracks() {
 
 function routeSSEEvent(evt) {
   if (!TRACKS.has(evt.session_id)) {
-    if (autoAddRaceTracks) createTrack(evt.session_id);
-    else return;
+    // A hidden session stays hidden until the user brings it back.
+    if (!autoAddRaceTracks || (STATE.hiddenSessions.has(evt.session_id) && !STATE.showHidden)) return;
+    createTrack(evt.session_id);
   }
   const track = TRACKS.get(evt.session_id);
-  if (!track || evt.seq <= track.lastSeq) return;
+  if (!track || track.events.some(e => e.event_id === evt.event_id)) return;
+  if (evt.seq <= track.lastSeq && track.loaded) return;
   track.events.push(evt);
-  track.lastSeq = evt.seq;
+  if (evt.seq > track.lastSeq) track.lastSeq = evt.seq;
   renderTrack(evt.session_id);
 }
 
@@ -208,7 +208,7 @@ function renderTrack(sid) {
   agent.innerHTML = `
     <div class="race-agent-name" title="${escapeHtml(sid)}">${escapeHtml(name)}</div>
     <div class="race-agent-meta"><code>${escapeHtml(shortId(sid))}</code>${model}</div>
-    <div class="race-agent-meta">${track.events.length} events${latest ? ` · ${fmtRel(latest.ts)}` : ""}</div>
+    <div class="race-agent-meta">${track.events.length} events${latest ? ` · ${escapeHtml(fmtRel(latest.ts))}` : ""}</div>
     ${track.costStr ? `<div class="race-agent-cost">${escapeHtml(track.costStr)}</div>` : ""}
   `;
 
@@ -268,12 +268,13 @@ function buildTurnGroup(track, group, active) {
 
 function buildRaceEvent(track, evt) {
   const node = document.createElement("div");
-  node.className = `race-event ${evt.type}`;
+  node.className = "race-event";
+  if (/^[a-z][a-z0-9_]*$/.test(String(evt.type))) node.classList.add(evt.type);
   node.title = summaryFor(evt);
   node.innerHTML = `
-    <div class="race-event-top"><span class="pill ${evt.type}">${evt.type.replace(/_/g," ")}</span>${toolNamePillHTML(evt)}</div>
+    <div class="race-event-top">${typePillHTML(evt.type)}${toolNamePillHTML(evt)}</div>
     <div class="race-event-summary ${summaryClass(evt)}">${escapeHtml(summaryFor(evt))}</div>
-    <div class="race-event-time">${fmtTs(evt.ts)} · #${evt.seq}</div>
+    <div class="race-event-time">${escapeHtml(fmtTs(evt.ts))} · #${escapeHtml(evt.seq)}</div>
   `;
   node.addEventListener("click", () => openInspector(track, evt));
   return node;
@@ -344,13 +345,13 @@ function openInspector(track, evt) {
   if (inspectorWrap) inspectorWrap.textContent = "↩";
   const sess = track.session || STATE.sessions.find(s => s.session_id === evt.session_id);
   const name = sess?.agent_name ?? sess?.cwd?.split("/").pop() ?? shortId(evt.session_id);
-  inspectorTitle.textContent = evt.type.replace(/_/g, " ");
+  inspectorTitle.textContent = String(evt.type).replace(/_/g, " ");
   inspectorBody.innerHTML = `
     <div class="race-inspector-meta">
       <span>agent</span><span title="${escapeHtml(evt.session_id)}">${escapeHtml(name)} · ${escapeHtml(shortId(evt.session_id))}</span>
       <span>time</span><span>${escapeHtml(fmtTs(evt.ts))}</span>
-      <span>seq</span><span>${evt.seq}</span>
-      <span>type</span><span><span class="pill ${evt.type}">${evt.type.replace(/_/g," ")}</span>${toolNamePillHTML(evt)}</span>
+      <span>seq</span><span>${escapeHtml(evt.seq)}</span>
+      <span>type</span><span>${typePillHTML(evt.type)}${toolNamePillHTML(evt)}</span>
     </div>
     <div class="race-inspector-summary">${escapeHtml(summaryFor(evt))}</div>
     <div class="race-inspector-detail"><pre>${escapeHtml(JSON.stringify(evt.payload, null, 2))}</pre></div>

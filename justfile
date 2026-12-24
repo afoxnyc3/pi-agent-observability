@@ -10,6 +10,10 @@ steelman_api_target := env_var_or_default("STEELMAN_API_TARGET", "http://127.0.0
 agent_pool := env_var_or_default("OBS_POOL", "manual-agent")
 agent_tag := env_var_or_default("OBS_TAG", "just-agent")
 agent_name := env_var_or_default("OBS_NAME", "just-agent")
+# The --o-* flags belong to the observability extension, so every recipe that
+# passes one must load it; pi rejects them as unknown options otherwise.
+obs_ext := justfile_directory() + "/extension/pi-observability.ts"
+pi_obs := 'OBS_AUTH_TOKEN="' + obs_token + '" OBS_SERVER_URL="' + obs_url + '" pi -e "' + obs_ext + '"'
 
 # List available project commands
 default:
@@ -156,31 +160,31 @@ steelman-web:
 
 # Boot an interactive Pi coding agent with the observability extension. Start `just all` or `just obs` first.
 agent:
-  @OBS_AUTH_TOKEN="{{obs_token}}" OBS_SERVER_URL="{{obs_url}}" pi -e "$PWD/extension/pi-observability.ts" --o-pool "{{agent_pool}}" --o-tag "{{agent_tag}}" --o-name "{{agent_name}}"
+  @{{pi_obs}} --o-pool "{{agent_pool}}" --o-tag "{{agent_tag}}" --o-name "{{agent_name}}"
 
 # Generate specs for Steelman artifacts via the /spec skill
 specagent:
-  pi "/spec prompts/steelman1.txt" --o-name specagent
+  {{pi_obs}} "/spec prompts/steelman1.txt" --o-name specagent
 
 # Generate HTML specs for Steelman artifacts via the /htmlspec skill
 htmlagent:
-  pi "/htmlspec prompts/steelman1.txt" --o-name htmlagent
+  {{pi_obs}} "/htmlspec prompts/steelman1.txt" --o-name htmlagent
 
 # Generate HTML specs for Steelman artifacts via the /htmlspec skill (alt entry point)
 htmlvspec:
-  pi "/htmlspec prompts/steelman1.txt" --o-name htmlvspec
+  {{pi_obs}} "/htmlspec prompts/steelman1.txt" --o-name htmlvspec
 
 # Ping the /spec slash command with a trivial prompt (smoke test for the spec skill)
 specping:
-  pi "ping" --o-name md-plan
+  {{pi_obs}} "ping" --o-name md-plan
 
 # Ping the /htmlspec slash command with a trivial prompt (smoke test for the htmlspec skill)
 htmlping:
-  pi "ping" --o-name html-plan
+  {{pi_obs}} "ping" --o-name html-plan
 
 # Ping the /vspec slash command with a trivial prompt (smoke test for the vspec skill)
 htmlvping:
-  pi "ping" --o-name v-plan
+  {{pi_obs}} "ping" --o-name v-plan
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  EXTRA  —  build, validate, backup
@@ -194,20 +198,10 @@ build-steelman-web:
 validate-steelman:
   @STEELMAN_PORT="{{steelman_port}}" bun apps/steelman/scripts/validate-steelman.ts
 
-# Create a timestamped backup of the active SQLite database
+# Run the regression suite (server, extension, Steelman backend, and browser UI tests)
+test:
+  @bun test tests/
+
+# Create a timestamped, consistent backup of the active SQLite database (safe while the server is running)
 backup:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  mkdir -p backups
-  if [ ! -f db/obs.db ]; then
-    echo "✗ No active database 'db/obs.db' found to back up." >&2
-    exit 1
-  fi
-  ts=$(date +"%Y%m%d_%H%M%S")
-  if command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 db/obs.db ".backup 'backups/obs_backup_${ts}.db'"
-    echo "✓ Safe database backup created: backups/obs_backup_${ts}.db"
-  else
-    cp db/obs.db "backups/obs_backup_${ts}.db"
-    echo "✓ Database backup created via file copy: backups/obs_backup_${ts}.db"
-  fi
+  @bun scripts/backup-db.ts

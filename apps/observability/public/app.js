@@ -12,7 +12,8 @@ const STATE = {
   token: new URLSearchParams(location.search).get("token") ?? "",
   view: "single", mode: "form", pool: "", tag: "", search: "", sort: "latest", hideAfter: "30m", showHidden: false,
   typeFilter: new Set(), autoScroll: true,
-  selectedSessionId: null, sessions: [], events: [], sessionsLoaded: false, hiddenSessions: loadHiddenSessions(),
+  selectedSessionId: null, sessions: [], rawSessions: [], events: [], sessionsLoaded: false, hiddenSessions: loadHiddenSessions(),
+  authFailed: false, loadingOlder: false,
   sidebarCollapsed: loadSidebarCollapsed(),
   focusedIdx: -1, lastEventTs: null,
   sseReconnectDelay: 1000, maxReconnectDelay: 10_000,
@@ -26,10 +27,12 @@ window.__OBS_STATE = STATE;
 // ─── URL state ──────────────────────────────────────────────────────────────
 
 function loadURLState() {
-  const h = location.hash.replace(/^#/, "");
-  if (!h) return;
-  const p = new URLSearchParams(h);
+  // The hash wins; anything it does not specify falls back to what this
+  // browser last used. (A URL with no hash at all used to skip the stored
+  // preferences entirely, so the layout mode reset on every fresh open.)
+  const p = new URLSearchParams(location.hash.replace(/^#/, ""));
   if (p.has("view")) STATE.view = p.get("view");
+  else { const stored = localStorage.getItem("obs-view"); if (stored) STATE.view = stored; }
   if (!["single", "swimlane", "race"].includes(STATE.view)) STATE.view = "single";
   if (p.has("mode")) STATE.mode = p.get("mode");
   else { const stored = localStorage.getItem("obs-mode"); if (stored === "form" || stored === "function") STATE.mode = stored; }
@@ -152,21 +155,53 @@ function summaryClass(evt) {
   return "";
 }
 
+// Everything in an event — payload text, tool output, model and agent names,
+// even the type — is data produced by an agent (or by whatever it read on the
+// web). None of it may reach innerHTML unescaped.
+function typePillHTML(type) {
+  const t = String(type ?? "");
+  const cls = /^[a-z][a-z0-9_]*$/.test(t) ? t : "custom";
+  return `<span class="pill ${cls}">${escapeHtml(t.replace(/_/g, " "))}</span>`;
+}
+
+// Copy / wrap buttons carry no inline handlers: the event id travels in a data
+// attribute and one delegated listener (below) acts on it.
+function copyButtonHTML(evt) {
+  return `<button class="copy-btn" data-copy-event="${escapeHtml(evt.event_id)}">📋</button>`;
+}
+
 function renderDetailHTML(evt) {
   const chips = [];
   if (evt.type === "tool_result" && evt.payload?.details_summary?.exit_code !== undefined) {
     const ec = evt.payload.details_summary.exit_code;
-    chips.push(`<span class="exit-chip ${ec !== 0 ? 'err' : 'ok'}">exit ${ec}</span>`);
+    chips.push(`<span class="exit-chip ${ec !== 0 ? 'err' : 'ok'}">exit ${escapeHtml(ec)}</span>`);
   }
   if (evt.type === "assistant_message") {
-    if (evt.payload?.stop_reason) chips.push(`<span class="exit-chip ok">${evt.payload.stop_reason}</span>`);
-    if (evt.payload?.latency_ms) chips.push(`<span class="exit-chip ok">${evt.payload.latency_ms}ms</span>`);
-    if (evt.payload?.turn_index !== undefined) chips.push(`<span class="exit-chip ok">turn ${evt.payload.turn_index}</span>`);
+    if (evt.payload?.stop_reason) chips.push(`<span class="exit-chip ok">${escapeHtml(evt.payload.stop_reason)}</span>`);
+    if (evt.payload?.latency_ms) chips.push(`<span class="exit-chip ok">${escapeHtml(evt.payload.latency_ms)}ms</span>`);
+    if (evt.payload?.turn_index !== undefined) chips.push(`<span class="exit-chip ok">turn ${escapeHtml(evt.payload.turn_index)}</span>`);
   }
-  const cBtn = `<button class="copy-btn" onclick="event.stopPropagation();OBS.copyEvent('${evt.event_id}')">📋</button>`;
-  const wBtn = `<button class="wrap-btn" onclick="event.stopPropagation();let p=this.parentElement.querySelector('pre');p.style.whiteSpace=p.style.whiteSpace==='pre-wrap'?'pre':'pre-wrap';this.textContent=p.style.whiteSpace==='pre-wrap'?'↩':'→'">→</button>`;
-  return `${cBtn}${wBtn}${chips.join(" ")}<pre>${escapeHtml(JSON.stringify(evt.payload, null, 2))}</pre>`;
+  const wBtn = `<button class="wrap-btn" data-wrap-toggle>→</button>`;
+  return `${copyButtonHTML(evt)}${wBtn}${chips.join(" ")}<pre>${escapeHtml(JSON.stringify(evt.payload, null, 2))}</pre>`;
 }
+
+document.addEventListener("click", (e) => {
+  const target = e.target instanceof Element ? e.target : null;
+  const copy = target?.closest("[data-copy-event]");
+  if (copy) {
+    e.stopPropagation();
+    window.OBS.copyEvent(copy.dataset.copyEvent);
+    return;
+  }
+  const wrap = target?.closest("[data-wrap-toggle]");
+  if (wrap) {
+    e.stopPropagation();
+    const pre = wrap.parentElement.querySelector("pre");
+    if (!pre) return;
+    pre.style.whiteSpace = pre.style.whiteSpace === "pre-wrap" ? "pre" : "pre-wrap";
+    wrap.textContent = pre.style.whiteSpace === "pre-wrap" ? "↩" : "→";
+  }
+}, true);
 
 // ─── API helpers ────────────────────────────────────────────────────────────
 
@@ -237,6 +272,10 @@ function computeAgentInfo(sid) {
     cacheRead  += u.cache_read  ?? 0;
     cacheWrite += u.cache_write ?? 0;
   }
+  // The timeline holds at most the newest page of a long session, so the
+  // server totals are authoritative whenever they are available.
+  if (stats.cache_read_tokens != null) cacheRead = stats.cache_read_tokens;
+  if (stats.cache_write_tokens != null) cacheWrite = stats.cache_write_tokens;
 
   // Latest assistant_message: context-used + perf metrics for the last turn.
   //
@@ -276,8 +315,10 @@ function computeAgentInfo(sid) {
     name: s.agent_name ?? s.cwd?.split("/").pop() ?? shortId(sid),
     sid, shortSid: shortId(sid),
     model: s.model || "", provider: s.provider || "",
-    tags: s.tags || [], pool: s.pool || "default",
-    eventCount: s.event_count ?? events.length,
+    tags: Array.isArray(s.tags) ? s.tags : [], pool: s.pool || "default",
+    // The list poll lags the live stream by up to a few seconds; take whichever
+    // source has seen the most.
+    eventCount: Math.max(s.event_count ?? 0, stats.event_count ?? 0, events.length),
     durationMs, cost: stats.total_cost ?? 0,
     inputTokens, outputTokens, cacheRead, cacheWrite,
     totalTokens: stats.total_tokens ?? (inputTokens + outputTokens),
@@ -313,7 +354,7 @@ function renderAgentSubnav() {
   sessionSubnav.innerHTML = `
     <div class="snav-group snav-identity">
       <div class="snav-name" title="${escapeHtml(info.sid)}">${escapeHtml(info.name)}</div>
-      <div class="snav-sid"><code>${info.shortSid}</code>${info.model ? `<span class="snav-model">${escapeHtml(info.model)}</span>` : ""}</div>
+      <div class="snav-sid"><code>${escapeHtml(info.shortSid)}</code>${info.model ? `<span class="snav-model">${escapeHtml(info.model)}</span>` : ""}</div>
       <div class="snav-tags"><span class="snav-pool">${escapeHtml(info.pool)}</span>${tagsHtml}</div>
     </div>
     <div class="snav-group snav-stats">
@@ -391,6 +432,10 @@ window.setView = function(mode) {
   if (sessionSubnav) sessionSubnav.style.display = (mode === "single" && STATE.selectedSessionId) ? "flex" : "none";
   autoAddRow.style.display = mode === "swimlane" || mode === "race" ? "" : "none";
   renderSessions();
+  // The stream is filtered to the selected session in single view and is
+  // unfiltered in the multi-agent views, so it has to be re-opened whenever
+  // the view changes. (Skipped during boot, before the first connection.)
+  if (sseStarted) updateSSEFilter();
   if (mode === "swimlane") {
     if ((window.__swimlaneGetLanes?.() ?? []).length === 0 && STATE.selectedSessionId) {
       window.__swimlaneEnsureLane?.(STATE.selectedSessionId);
@@ -414,46 +459,115 @@ window.setView = function(mode) {
 
 // ─── Sessions ───────────────────────────────────────────────────────────────
 
+const statsStamp = {};   // sid → event_count the cached stats were fetched at
+let pinnedSession = null; // selected session when it is outside the list page
+let pinLookup = null;     // sid currently being looked up
+
+function setAuthFailed(failed) {
+  if (STATE.authFailed === failed) return;
+  STATE.authFailed = failed;
+  if (failed) {
+    disconnectSSE();
+    liveLabel.textContent = "auth";
+    renderSessions();
+  } else if (sseStarted) {
+    connectSSE();
+  }
+}
+
+// Sort / filter the last fetched page using whatever stats are known so far.
+// Runs again as stats arrive, so "Errors only" and "Most expensive" converge
+// instead of working from an empty stats cache on first load.
+function applySessionSort() {
+  let sessions = [...STATE.rawSessions];
+  if (pinnedSession && STATE.selectedSessionId === pinnedSession.session_id
+      && !sessions.some(s => s.session_id === pinnedSession.session_id)) {
+    sessions.push(pinnedSession);
+  }
+  if (STATE.sort === "errors") {
+    sessions = sessions.filter(s => (STATE.sessionStats[s.session_id]?.error_count ?? 0) > 0
+      || (STATE.view === "single" && s.session_id === STATE.selectedSessionId));
+  }
+  if (STATE.sort === "expensive") {
+    sessions.sort((a, b) => (STATE.sessionStats[b.session_id]?.total_cost ?? 0) - (STATE.sessionStats[a.session_id]?.total_cost ?? 0));
+  }
+  STATE.sessions = sessions;
+}
+
 async function fetchSessions() {
   try {
     const url = apiUrl("/sessions", { pool: STATE.pool, tag: STATE.tag, limit: 100 });
     const res = await fetch(url, { headers: authHeaders() });
+    if (res.status === 401) { setAuthFailed(true); return; }
     if (!res.ok) return;
     const data = await res.json();
-    // Apply sort
-    let sessions = data.sessions ?? [];
-    if (STATE.sort === "errors") {
-      sessions = sessions.filter(s => (STATE.sessionStats[s.session_id]?.error_count ?? 0) > 0);
-    }
-    if (STATE.sort === "expensive") {
-      sessions.sort((a, b) => (STATE.sessionStats[b.session_id]?.total_cost ?? 0) - (STATE.sessionStats[a.session_id]?.total_cost ?? 0));
-    }
-    STATE.sessions = sessions;
+    setAuthFailed(false);
+    STATE.rawSessions = (data.sessions ?? []).filter(s => s && typeof s.session_id === "string" && s.session_id);
+    await ensureSelectedSessionListed();
+    applySessionSort();
     STATE.sessionsLoaded = true;
     renderSessions();
     updateBreadcrumb();
     if (STATE.view === "swimlane") window.__swimlaneOnSessions?.();
     if (STATE.view === "race") window.__raceOnSessions?.();
-    // Fetch stats for all visible sessions
-    for (const s of sessions) {
-      if (!STATE.sessionStats[s.session_id]) fetchSessionStats(s.session_id);
+    // Stats are cached per session and refreshed whenever the session has
+    // grown since they were fetched; otherwise cost, tokens and error counts
+    // would freeze at whatever they were when the page first saw the session.
+    // (Iterates the unfiltered page: "Errors only" needs stats to decide what to show.)
+    const known = pinnedSession ? [...STATE.rawSessions, pinnedSession] : STATE.rawSessions;
+    for (const s of known) {
+      if (statsStamp[s.session_id] !== s.event_count) fetchSessionStats(s.session_id, s.event_count);
     }
+    updatePaneLabel();
   } catch { /* poll retries */ }
 }
 
-async function fetchSessionStats(sid) {
+// A deep link (or a long-lived tab) can point at a session that is not on the
+// first page of the list: older than the 100 most recent, or outside the
+// current pool/tag filter. Look it up directly rather than dropping the
+// selection; only a session the server does not know is cleared.
+async function ensureSelectedSessionListed() {
+  const sid = STATE.selectedSessionId;
+  if (STATE.view !== "single" || !sid) { pinnedSession = null; return; }
+  if (STATE.rawSessions.some(s => s.session_id === sid)) { pinnedSession = null; return; }
+  if (pinLookup === sid) return;
+  pinLookup = sid;
   try {
-    const url = apiUrl(`/sessions/${sid}/stats`);
+    const res = await fetch(apiUrl(`/sessions/${encodeURIComponent(sid)}`), { headers: authHeaders() });
+    if (STATE.selectedSessionId !== sid) return;
+    if (res.ok) {
+      pinnedSession = (await res.json()).session ?? null;
+    } else if (res.status === 404) {
+      pinnedSession = null;
+      clearSelectedSession();
+    }
+  } catch { /* keep whatever we had; the next poll retries */ }
+  finally { pinLookup = null; }
+}
+
+async function fetchSessionStats(sid, stamp) {
+  try {
+    const url = apiUrl(`/sessions/${encodeURIComponent(sid)}/stats`);
     const res = await fetch(url, { headers: authHeaders() });
     if (!res.ok) return;
     const stats = await res.json();
     STATE.sessionStats[sid] = stats;
+    if (stamp !== undefined) statsStamp[sid] = stamp;
+    if (STATE.sort !== "latest") applySessionSort();
     // Re-render sidebar if this session is visible
-    if (STATE.sessions.some(s => s.session_id === sid)) renderSessions();
+    if (STATE.sort !== "latest" || STATE.sessions.some(s => s.session_id === sid)) renderSessions();
     if (STATE.view === "swimlane") window.__swimlaneStatsUpdate?.(sid, stats);
     if (STATE.view === "race") window.__raceStatsUpdate?.(sid, stats);
-    if (sid === STATE.selectedSessionId) renderAgentSubnav();
+    if (sid === STATE.selectedSessionId) { renderAgentSubnav(); updateOlderBar(); }
   } catch { /* ignore */ }
+}
+
+// Live events that change the totals refresh the selected session's stats
+// right away (debounced) instead of waiting for the next list poll.
+let statsTimer = null;
+function scheduleStatsRefresh(sid) {
+  clearTimeout(statsTimer);
+  statsTimer = setTimeout(() => fetchSessionStats(sid), 400);
 }
 
 function isHiddenByAge(s) {
@@ -465,7 +579,11 @@ function isHiddenByAge(s) {
 
 function visibleSessions() {
   if (STATE.showHidden) return [...STATE.sessions];
-  return STATE.sessions.filter(s => !STATE.hiddenSessions.has(s.session_id) && !isHiddenByAge(s));
+  // The session open in single view always stays listed, however old it is:
+  // ageing out of the sidebar must not close what the user is reading.
+  const pinned = STATE.view === "single" ? STATE.selectedSessionId : null;
+  return STATE.sessions.filter(s => s.session_id === pinned
+    || (!STATE.hiddenSessions.has(s.session_id) && !isHiddenByAge(s)));
 }
 
 function saveHiddenSessions() {
@@ -479,7 +597,7 @@ function hideSessionFromSidebar(sid) {
   // hides it everywhere, not just the sidebar.
   if (window.__swimlaneIsSelected?.(sid)) window.__swimlaneToggle?.(sid);
   if (window.__raceIsSelected?.(sid)) window.__raceToggle?.(sid);
-  if (STATE.view === "single" && STATE.selectedSessionId === sid && !STATE.showHidden) clearSelectedSession();
+  if (STATE.view === "single" && STATE.selectedSessionId === sid) clearSelectedSession();
   else { renderSessions(); saveURLState(); }
 }
 
@@ -525,11 +643,15 @@ function clearSelectedSession() {
 
 function renderSessions() {
   sessionList.innerHTML = "";
-  const filtered = visibleSessions();
-  if (STATE.sessionsLoaded && STATE.view === "single" && STATE.selectedSessionId && !filtered.some(s => s.session_id === STATE.selectedSessionId)) {
-    clearSelectedSession();
+  if (STATE.authFailed) {
+    if (!STATE.sidebarCollapsed) {
+      sessionList.innerHTML = `<div id="auth-notice" style="padding:10px;color:var(--red);font-size:11px;line-height:1.5">${
+        STATE.token ? "The server rejected this access token." : "This server needs an access token."
+      } Open the dashboard with <code>?token=…</code> set to the server's <code>OBS_AUTH_TOKEN</code>.</div>`;
+    }
     return;
   }
+  const filtered = visibleSessions();
   if (!filtered.length) {
     if (!STATE.sidebarCollapsed) {
       sessionList.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:11px">no sessions</div>';
@@ -552,7 +674,7 @@ function renderSessions() {
     el.className = "session-item" + (isSel ? " selected" : "") + ((hiddenByUser || hiddenByAge) ? " hidden-session" : "");
     const shortId = s.session_id.slice(0, 8);
     const stats = STATE.sessionStats[s.session_id];
-    const costStr = stats ? `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk` : "";
+    const costStr = stats ? `$${(stats.total_cost ?? 0).toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk` : "";
     const hasErr = stats && stats.error_count > 0;
     const isAckd = STATE.ackd.has(s.session_id);
     const errDotHtml = hasErr ? ` <span class="err-dot${isAckd ? ' ackd' : ''}">●</span>` : '';
@@ -570,7 +692,7 @@ function renderSessions() {
 
     const info = document.createElement("div");
     info.className = "info";
-    info.innerHTML = `<div class="name">${escapeHtml(name)}${errDotHtml}${hiddenNote}</div><div class="uuid">${shortId}${s.model ? " · " + s.model : ""}</div><div class="meta">${s.pool} · ${s.event_count} events · ${relTime}</div>${costStr ? `<div class="cost">${costStr}</div>` : ""}`;
+    info.innerHTML = `<div class="name">${escapeHtml(name)}${errDotHtml}${hiddenNote}</div><div class="uuid">${escapeHtml(shortId)}${s.model ? " · " + escapeHtml(s.model) : ""}</div><div class="meta">${escapeHtml(s.pool)} · ${escapeHtml(s.event_count)} events · ${escapeHtml(relTime)}</div>${costStr ? `<div class="cost">${escapeHtml(costStr)}</div>` : ""}`;
 
     if (STATE.view === "single") {
       el.addEventListener("click", () => selectSession(s.session_id));
@@ -659,12 +781,32 @@ function selectSession(sid) {
   saveURLState();
 }
 
+// Union of two event lists, de-duplicated by id and ordered by seq.
+function mergeEvents(a, b) {
+  const byId = new Map();
+  for (const e of a ?? []) if (e?.event_id) byId.set(e.event_id, e);
+  for (const e of b ?? []) if (e?.event_id) byId.set(e.event_id, e);
+  return [...byId.values()].sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
+}
+
+// Title of the single-view pane. Re-applied after each list poll because a
+// deep link starts loading before the session's name is known.
+function updatePaneLabel() {
+  const sid = STATE.selectedSessionId;
+  if (STATE.view !== "single" || !sid) return;
+  const s = STATE.sessions.find(x => x.session_id === sid);
+  const label = s ? (s.agent_name ?? (s.cwd?.split("/").pop() || shortId(sid))) : shortId(sid);
+  if (paneLabel.textContent !== label) paneLabel.textContent = label;
+}
+
 async function loadSession(sid) {
   const s = STATE.sessions.find(x => x.session_id === sid);
-  paneLabel.textContent = s ? (s.agent_name ?? s.cwd?.split("/").pop() ?? shortId(sid)) : shortId(sid);
+  updatePaneLabel();
   const events = await fetchSessionEvents(sid);
   if (STATE.selectedSessionId !== sid) return;
-  STATE.events = events || [];
+  // Live events can arrive while the history request is in flight; merge
+  // rather than overwrite so they are not lost.
+  STATE.events = mergeEvents(events, STATE.events.filter(e => e.session_id === sid));
   STATE.renderDirty = true;
   for (const e of STATE.events) STATE.seenIds.add(e.event_id);
   renderAllEvents();
@@ -674,16 +816,85 @@ async function loadSession(sid) {
   renderAgentSubnav();
 }
 
-async function fetchSessionEvents(sid, sinceSeq) {
+// After the live stream (re)connects, fetch whatever the selected session
+// recorded while the stream was down.
+async function resyncSingle() {
+  const sid = STATE.selectedSessionId;
+  if (STATE.view !== "single" || !sid || !STATE.events.length) return;
+  const lastSeq = STATE.events.reduce((m, e) => Math.max(m, e.seq ?? -1), -1);
+  const missed = await fetchSessionEvents(sid, lastSeq);
+  if (STATE.selectedSessionId !== sid || !missed.length) return;
+  const fresh = missed.filter(e => !STATE.seenIds.has(e.event_id));
+  if (!fresh.length) return;
+  STATE.events = mergeEvents(STATE.events, fresh);
+  for (const e of fresh) STATE.seenIds.add(e.event_id);
+  renderAllEvents();
+  renderAgentSubnav();
+  scheduleStatsRefresh(sid);
+}
+
+async function fetchSessionEvents(sid, sinceSeq, beforeSeq) {
   try {
     const params = { limit: 1000 };
     if (sinceSeq !== undefined) params.since_seq = sinceSeq;
-    const url = apiUrl(`/sessions/${sid}/events`, params);
+    if (beforeSeq !== undefined) params.before_seq = beforeSeq;
+    const url = apiUrl(`/sessions/${encodeURIComponent(sid)}/events`, params);
     const res = await fetch(url, { headers: authHeaders() });
     if (!res.ok) return [];
     const data = await res.json();
     return data.events ?? [];
   } catch { return []; }
+}
+
+// The timeline loads the newest 1000 events. When the session is longer, a bar
+// at the top says so and pages further back on request.
+function olderEventsRemaining() {
+  const sid = STATE.selectedSessionId;
+  if (!sid || !STATE.events.length) return 0;
+  const total = STATE.sessionStats[sid]?.event_count
+    ?? STATE.sessions.find(x => x.session_id === sid)?.event_count ?? 0;
+  return Math.max(0, total - STATE.events.length);
+}
+
+function updateOlderBar() {
+  let bar = document.getElementById("older-events-bar");
+  const remaining = STATE.view === "single" ? olderEventsRemaining() : 0;
+  if (!remaining) { bar?.remove(); return; }
+  if (!bar) {
+    bar = document.createElement("button");
+    bar.id = "older-events-bar";
+    bar.type = "button";
+    bar.className = "btn-sm";
+    bar.style.cssText = "display:block;width:100%;margin:0 0 6px;padding:6px;text-align:center";
+    bar.addEventListener("click", loadOlderEvents);
+  }
+  if (bar.parentNode !== eventView || eventView.firstChild !== bar) eventView.prepend(bar);
+  bar.disabled = STATE.loadingOlder;
+  bar.textContent = STATE.loadingOlder
+    ? "Loading older events…"
+    : `Showing the latest ${STATE.events.length.toLocaleString()} of ${(STATE.events.length + remaining).toLocaleString()} events. Load ${Math.min(1000, remaining).toLocaleString()} older`;
+}
+
+async function loadOlderEvents() {
+  const sid = STATE.selectedSessionId;
+  if (!sid || STATE.loadingOlder || !STATE.events.length) return;
+  STATE.loadingOlder = true;
+  updateOlderBar();
+  const firstSeq = STATE.events.reduce((m, e) => Math.min(m, e.seq ?? Infinity), Infinity);
+  const older = await fetchSessionEvents(sid, undefined, firstSeq);
+  STATE.loadingOlder = false;
+  if (STATE.selectedSessionId !== sid) return;
+  if (older.length) {
+    // Keep the reader where they are: the rows they were looking at stay put
+    // while the older page is inserted above.
+    const fromBottom = eventView.scrollHeight - eventView.scrollTop;
+    STATE.events = mergeEvents(older, STATE.events);
+    for (const e of older) STATE.seenIds.add(e.event_id);
+    STATE.autoScroll = false;
+    renderAllEvents();
+    eventView.scrollTop = eventView.scrollHeight - fromBottom;
+  }
+  updateOlderBar();
 }
 
 // ─── Event rendering (single mode, append-only) ────────────────────────────
@@ -701,15 +912,17 @@ function getFilteredEvents() {
 function renderAllEvents() {
   eventView.innerHTML = "";
   const evts = getFilteredEvents();
+  STATE.renderDirty = false;
   if (!evts.length) {
     eventView.innerHTML = '<div class="empty-state" style="font-size:12px">no matching events</div>';
+    updateOlderBar();
     return;
   }
   for (let i = 0; i < evts.length; i++) {
     eventView.appendChild(buildEventRow(evts[i], i));
   }
+  updateOlderBar();
   if (STATE.autoScroll) scrollEventViewToBottom();
-  STATE.renderDirty = false;
   updateAgeTicker();
 }
 
@@ -717,18 +930,23 @@ function appendEventSingle(evt) {
   if (!STATE.selectedSessionId || evt.session_id !== STATE.selectedSessionId) return;
   if (STATE.seenIds.has(evt.event_id)) return;
   STATE.seenIds.add(evt.event_id);
+  const inOrder = !STATE.events.length || (evt.seq ?? 0) >= (STATE.events[STATE.events.length - 1].seq ?? 0);
   STATE.events.push(evt);
+  if (!inOrder) STATE.events.sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
   if (evt.ts) STATE.lastEventTs = evt.ts;
 
-  if (STATE.renderDirty || !matchesFilters(evt)) {
-    // Filters active or dirty — rebuild
+  if (STATE.renderDirty || !inOrder) {
     renderAllEvents();
-  } else {
-    const idx = STATE.events.length - 1;
-    eventView.appendChild(buildEventRow(evt, idx, true));
+  } else if (matchesFilters(evt)) {
+    // First visible row replaces the "no matching events" placeholder.
+    eventView.querySelector(".empty-state")?.remove();
+    eventView.appendChild(buildEventRow(evt, -1, true));
     if (STATE.autoScroll) scrollEventViewToBottom();
     updateAgeTicker();
   }
+  // An event the active filters hide changes nothing on screen: the timeline
+  // is left alone so open details and the reader's place survive.
+  if (evt.type === "assistant_message" || evt.type === "error") scheduleStatsRefresh(evt.session_id);
   renderAgentSubnav();
 }
 
@@ -745,8 +963,7 @@ function buildEventRow(evt, idx, isLive = false) {
   const frag = document.createDocumentFragment();
   const row = document.createElement("div");
   row.className = "evt-row" + (idx === STATE.focusedIdx ? " focused" : "");
-  row.dataset.idx = idx;
-  row.innerHTML = `<span class="evt-ts">${fmtTs(evt.ts)}</span><span class="evt-type"><span class="pill ${evt.type}">${evt.type.replace(/_/g," ")}</span>${toolNamePillHTML(evt)}</span><span class="evt-summary ${summaryClass(evt)}">${summaryFor(evt)}</span>`;
+  row.innerHTML = `<span class="evt-ts">${escapeHtml(fmtTs(evt.ts))}</span><span class="evt-type">${typePillHTML(evt.type)}${toolNamePillHTML(evt)}</span><span class="evt-summary ${summaryClass(evt)}">${escapeHtml(summaryFor(evt))}</span>`;
 
   if (isLive && typeof window.__pulseColorFor === "function") {
     row.style.setProperty("--pulse-color", window.__pulseColorFor(evt.type));
@@ -761,7 +978,10 @@ function buildEventRow(evt, idx, isLive = false) {
 
   row.addEventListener("click", () => {
     detail.classList.toggle("open");
-    STATE.focusedIdx = idx;
+    // Focus is the row's position among the rows on screen. (It used to be the
+    // index captured at build time, which is a different number once a filter
+    // is active and live rows have been appended.)
+    STATE.focusedIdx = eventRows().indexOf(row);
     refreshFocus();
   });
 
@@ -770,8 +990,12 @@ function buildEventRow(evt, idx, isLive = false) {
   return frag;
 }
 
+function eventRows() {
+  return Array.from(eventView.querySelectorAll(".evt-row"));
+}
+
 function refreshFocus() {
-  eventView.querySelectorAll(".evt-row").forEach((r, i) => {
+  eventRows().forEach((r, i) => {
     r.classList.toggle("focused", i === STATE.focusedIdx);
   });
 }
@@ -842,13 +1066,29 @@ btnCollapseAll.addEventListener("click", () => {
 
 // ─── Keyboard nav ──────────────────────────────────────────────────────────
 
+function isTypingTarget(el) {
+  if (!(el instanceof Element)) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+  // Checkboxes and buttons take no text, so shortcuts stay live on them.
+  return el.tagName === "INPUT" && !["checkbox", "radio", "button", "submit"].includes(el.type);
+}
+
 document.addEventListener("keydown", (e) => {
+  // Shortcuts never fire while the user is typing: "/" and "?" are ordinary
+  // characters in a search or a pool name.
+  if (isTypingTarget(e.target)) {
+    if (e.key === "Escape") e.target.blur();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "?") { e.preventDefault(); toggleHelp(); return; }
   if (e.key === "/" && STATE.view === "single" && STATE.selectedSessionId) {
     e.preventDefault(); searchBox.focus(); return;
   }
   if (STATE.view !== "single" || !STATE.selectedSessionId) return;
-  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  // Leave Enter/Space alone on focused buttons and links.
+  if ((e.key === "Enter" || e.key === " ") && e.target instanceof Element && e.target.closest("button, a, summary")) return;
 
   const evts = getFilteredEvents();
   switch (e.key) {
@@ -866,7 +1106,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 function scrollToFocused() {
-  const row = eventView.querySelector(`.evt-row[data-idx="${STATE.focusedIdx}"]`);
+  const row = eventRows()[STATE.focusedIdx];
   if (row) row.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 function toggleFocusedDetail() {
@@ -928,7 +1168,7 @@ window.OBS.copyEvent = function(eventId) {
     }
   }
   if (!evt) return;
-  navigator.clipboard.writeText(JSON.stringify(evt.payload, null, 2)).catch(() => {});
+  navigator.clipboard?.writeText(JSON.stringify(evt.payload, null, 2)).catch(() => {});
 };
 
 // ─── Age ticker & Re-anchoring ──────────────────────────────────────────────
@@ -956,6 +1196,8 @@ function updateBreadcrumb() {
 // ─── SSE ────────────────────────────────────────────────────────────────────
 
 let es = null;
+let sseStarted = false;
+let reconnectTimer = null;
 
 function updateSSEFilter() {
   disconnectSSE();
@@ -963,6 +1205,11 @@ function updateSSEFilter() {
 }
 
 function connectSSE() {
+  sseStarted = true;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (es) { es.close(); es = null; }
+  if (STATE.authFailed) return; // resumed by fetchSessions once the token works
   const params = {};
   if (STATE.pool) params.pool = STATE.pool;
   if (STATE.tag) params.tag = STATE.tag;
@@ -970,14 +1217,18 @@ function connectSSE() {
   if (STATE.token) params.token = STATE.token;
   const url = apiUrl("/events/stream", params);
 
-  es = new EventSource(url);
-  es.addEventListener("hello", () => {
+  const source = new EventSource(url);
+  es = source;
+  source.addEventListener("hello", () => {
+    if (es !== source) return;
     setLive(true);
     STATE.sseReconnectDelay = 1000;
+    if (STATE.view === "single") resyncSingle();
     if (STATE.view === "swimlane") window.__swimlaneOnReconnect?.();
     if (STATE.view === "race") window.__raceOnReconnect?.();
   });
-  es.addEventListener("event", (msg) => {
+  source.addEventListener("event", (msg) => {
+    if (es !== source) return;
     try {
       const evt = JSON.parse(msg.data);
       if (!evt?.event_id) return;
@@ -986,14 +1237,24 @@ function connectSSE() {
       else if (STATE.view === "race") window.__raceOnEvent?.(evt);
     } catch { /* ignore */ }
   });
-  es.onerror = () => {
-    setLive(false); es.close();
-    setTimeout(connectSSE, STATE.sseReconnectDelay);
+  source.onerror = () => {
+    source.close();
+    if (es !== source) return; // superseded by a newer connection
+    es = null;
+    setLive(false);
+    // One pending reconnect at a time; a filter or view change cancels it.
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connectSSE, STATE.sseReconnectDelay);
     STATE.sseReconnectDelay = Math.min(STATE.sseReconnectDelay * 2, STATE.maxReconnectDelay);
   };
 }
 
-function disconnectSSE() { if (es) { es.close(); es = null; } setLive(false); }
+function disconnectSSE() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (es) { es.close(); es = null; }
+  setLive(false);
+}
 function setLive(on) { liveDot.className = on ? "green" : "red"; liveLabel.textContent = on ? "live" : "off"; }
 
 // ─── Pool/tag/sort ──────────────────────────────────────────────────────────
@@ -1014,6 +1275,8 @@ tagFilter.addEventListener("input", onFilterChange);
 
 sortSelect.addEventListener("change", () => {
   STATE.sort = sortSelect.value;
+  applySessionSort();
+  renderSessions();
   fetchSessions();
   saveURLState();
 });
@@ -1080,7 +1343,11 @@ function fmtRel(ts) {
   if (s < 3600) return `${Math.floor(s/60)}m ago`;
   return `${Math.floor(s/3600)}h ago`;
 }
-function fmtTokens(n) { return n >= 1000 ? (n/1000).toFixed(1) + "k" : String(n); }
+function fmtTokens(n) {
+  n = Number(n) || 0;
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
+  return n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n);
+}
 function fmtBytes(n) {
   if (n == null) return "?";
   if (n < 1024) return n + "B";
@@ -1089,7 +1356,7 @@ function fmtBytes(n) {
 }
 function trunc(s, n) { if (!s) return ""; s = String(s); return s.length > n ? s.slice(0,n) + "…" : s; }
 function shortId(id) { return id?.slice(0,8) ?? "?"; }
-function escapeHtml(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+function escapeHtml(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
 function hashString(s) {
   let h = 2166136261;
   for (let i = 0; i < String(s).length; i++) {
@@ -1130,11 +1397,17 @@ function parseDuration(str) {
 Object.assign(window.OBS, {
   getState: () => STATE, summaryFor, summaryClass, renderDetailHTML,
   fmtTs, trunc, shortId, fetchSessionEvents, renderSessions, apiUrl, authHeaders,
-  fmtRel, fmtTokens, escapeHtml, toolNamePillHTML, saveURLState, updateBreadcrumb,
+  fmtRel, fmtTokens, escapeHtml, toolNamePillHTML, typePillHTML, copyButtonHTML, mergeEvents, saveURLState, updateBreadcrumb,
   getContextWindow, computeAgentInfo, fmtDuration,
 });
 
 // ─── Boot ───────────────────────────────────────────────────────────────────
+
+// The app writes the hash with history.replaceState, which never fires
+// "hashchange". So this only runs when the user navigates: pasting a deep
+// link into an open tab, or Back/Forward. All view state lives in the hash,
+// so reloading applies it exactly as a fresh open would.
+window.addEventListener("hashchange", () => location.reload());
 
 loadURLState();
 setMode(STATE.mode);

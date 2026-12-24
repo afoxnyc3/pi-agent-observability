@@ -14,8 +14,15 @@ const OBS_AUTH_TOKEN = process.env.OBS_AUTH_TOKEN || "";
 // Default the product agent to Gemini 3.5 Flash on Google. Override via env.
 const STEELMAN_MODEL = process.env.STEELMAN_AGENT_MODEL || "gemini-3.5-flash";
 const STEELMAN_PROVIDER = process.env.STEELMAN_AGENT_MODEL_PROVIDER || "google";
-const RUNS_DIR = path.join(APP_ROOT, "storage", "runs");
-const SESSION_DIR = path.join(APP_ROOT, ".sessions");
+const RUNS_DIR = process.env.STEELMAN_RUNS_DIR || path.join(APP_ROOT, "storage", "runs");
+const SESSION_DIR = process.env.STEELMAN_SESSION_DIR || path.join(APP_ROOT, ".sessions");
+const AGENT_TIMEOUT_MS = Number(process.env.STEELMAN_AGENT_TIMEOUT_MS || 180_000);
+const MAX_BODY_BYTES = 1024 * 1024;
+// Browsers may call this API only from the product UI: any loopback origin
+// (the Vite dev server and its proxy), this server's own origin, or origins
+// listed in STEELMAN_ALLOWED_ORIGINS. Starting a run spends model budget, so a
+// page on some other site must not be able to do it on the user's behalf.
+const EXTRA_ORIGINS = new Set((process.env.STEELMAN_ALLOWED_ORIGINS || "").split(",").map((o) => o.trim()).filter(Boolean));
 
 fs.mkdirSync(RUNS_DIR, { recursive: true });
 fs.mkdirSync(SESSION_DIR, { recursive: true });
@@ -97,12 +104,34 @@ function now() { return new Date().toISOString(); }
 function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", "access-control-allow-origin": "*", ...extraHeaders },
+    headers: { "content-type": "application/json", ...extraHeaders },
   });
 }
 
 function text(body: string, status = 200, contentType = "text/plain; charset=utf-8") {
-  return new Response(body, { status, headers: { "content-type": contentType, "access-control-allow-origin": "*" } });
+  return new Response(body, { status, headers: { "content-type": contentType } });
+}
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+function originAllowed(origin: string): boolean {
+  if (EXTRA_ORIGINS.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.origin === new URL(BASE_URL).origin) return true;
+    return ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname) || u.hostname === HOST;
+  } catch { return false; }
+}
+
+function withCors(req: Request, res: Response): Response {
+  const origin = req.headers.get("origin");
+  if (origin && originAllowed(origin)) {
+    res.headers.set("access-control-allow-origin", origin);
+    res.headers.append("vary", "Origin");
+  }
+  return res;
 }
 
 function emit(run: Run, event: ProductEvent) {
@@ -198,11 +227,15 @@ function persistRun(run: Run) {
   fs.writeFileSync(file, JSON.stringify(snapshot(run), null, 2));
 }
 
-function obsUrlFor(runId: string) {
+function obsUrlFor(runId: string, piSessionId?: string) {
   const u = new URL(OBS_SERVER_URL);
   if (OBS_AUTH_TOKEN) u.searchParams.set("token", OBS_AUTH_TOKEN);
   const view = process.env.STEELMAN_OBS_VIEW || "single";
-  u.hash = new URLSearchParams({ view, pool: "product-steelman", tag: `run-${runId}` }).toString();
+  const hash: Record<string, string> = { view, pool: "product-steelman", tag: `run-${runId}`, hide_after: "never" };
+  // Once the agent's session id is known the link opens that session directly
+  // instead of a filtered list the user still has to click through.
+  if (piSessionId) hash[view === "swimlane" ? "lanes" : view === "race" ? "race_lanes" : "sid"] = piSessionId;
+  u.hash = new URLSearchParams(hash).toString();
   return u.toString();
 }
 
@@ -233,18 +266,38 @@ function createRun(thesis: string): Run {
 }
 
 async function parseJson(req: Request) {
+  // Requiring a JSON content type keeps "simple" cross-site form/text posts
+  // (which browsers send without a CORS preflight) from reaching the API.
+  const type = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") throw new HttpError(415, "content-type must be application/json");
   const txt = await req.text();
-  return txt ? JSON.parse(txt) : {};
+  if (Buffer.byteLength(txt) > MAX_BODY_BYTES) throw new HttpError(413, "request body too large");
+  if (!txt.trim()) return {};
+  try {
+    const parsed = JSON.parse(txt);
+    if (parsed === null || typeof parsed !== "object") throw new Error("not an object");
+    return parsed;
+  } catch {
+    throw new HttpError(400, "request body must be a JSON object");
+  }
 }
 
 function startAgent(run: Run, prompt: string) {
   const agent = new PiRpcAgent(run);
   run.agent = agent;
   agent.start().then(() => agent.prompt(prompt)).catch((err) => {
-    run.error = err?.message || String(err);
-    appendChat(run, "system", `Agent failed to start: ${run.error}`);
-    setStatus(run, "error", run.error);
+    failRun(run, `Agent failed to start: ${err?.message || String(err)}`);
   });
+}
+
+// One place for every way a turn can fail: the user sees why in the chat, the
+// run is marked failed, and whatever was streaming stops showing as in progress.
+function failRun(run: Run, message: string) {
+  for (const m of run.chat) if (m.pending) m.pending = false;
+  run.error = message;
+  appendChat(run, "system", message);
+  emit(run, { type: "error", message });
+  setStatus(run, "error", message);
 }
 
 class JsonlReader {
@@ -267,8 +320,18 @@ class PiRpcAgent {
   private proc?: ChildProcessWithoutNullStreams;
   private currentAssistantId?: string;
   private started = false;
+  private exited = false;
+  private turnTimer?: ReturnType<typeof setTimeout>;
+  // State of the prompt currently being answered.
+  private sawDelta = false;        // the message in progress has streamed text
+  private needsSeparator = false;  // a previous model message already wrote text
+  private lastModelError?: string; // set when the last model message failed
+  private promptIds = new Set<string>();
 
   constructor(private run: Run) {}
+
+  /** True while the pi process can still take a prompt. */
+  get alive() { return this.started && !this.exited && !!this.proc && !this.proc.killed; }
 
   async start() {
     const obsExt = path.join(ROOT, "extension", "pi-observability.ts");
@@ -306,30 +369,25 @@ class PiRpcAgent {
     this.started = true;
     setStatus(this.run, "running", "Pi RPC agent started");
 
-    const timeoutMs = Number(process.env.STEELMAN_AGENT_TIMEOUT_MS || 180_000);
-    const timeout = setTimeout(() => {
-      if (this.run.status === "running") {
-        this.run.error = `Agent timed out after ${Math.round(timeoutMs / 1000)}s`;
-        emit(this.run, { type: "error", message: this.run.error });
-        setStatus(this.run, "error", this.run.error);
-        this.proc?.kill("SIGTERM");
-      }
-    }, timeoutMs);
-
     const reader = new JsonlReader((line) => this.handleLine(line));
     this.proc.stdout.on("data", (d) => reader.push(d));
     this.proc.stderr.on("data", (d) => {
       const msg = d.toString().trim();
       if (msg) emit(this.run, { type: "tool", phase: "update", name: "pi-stderr", text: msg.slice(0, 2000) });
     });
+    // A write to a process that has just exited must not take the server down.
+    this.proc.stdin.on("error", () => { /* surfaced through "close" */ });
     this.proc.on("error", (err) => {
-      this.run.error = err.message;
-      emit(this.run, { type: "error", message: err.message });
-      setStatus(this.run, "error", err.message);
+      this.exited = true;
+      this.clearTurnTimer();
+      failRun(this.run, `Agent failed to start: ${err.message}`);
     });
     this.proc.on("close", (code) => {
-      clearTimeout(timeout);
-      if (this.run.status === "running") setStatus(this.run, code === 0 ? "done" : "error", `Pi exited with code ${code}`);
+      this.exited = true;
+      this.clearTurnTimer();
+      if (this.run.status !== "running" && this.run.status !== "starting") return;
+      if (code === 0) this.finishTurn();
+      else failRun(this.run, `The agent stopped unexpectedly (exit code ${code ?? "unknown"}).`);
     });
 
     this.send({ type: "get_state", id: randomUUID() });
@@ -337,42 +395,133 @@ class PiRpcAgent {
 
   async prompt(message: string) {
     if (!this.started) await this.start();
+    if (!this.alive) throw new Error("agent is not running");
     this.currentAssistantId = undefined;
-    this.send({ id: randomUUID(), type: "prompt", message, streamingBehavior: "followUp" });
+    this.sawDelta = false;
+    this.needsSeparator = false;
+    this.lastModelError = undefined;
+    // The time limit applies to each prompt, not to the life of the process:
+    // a follow-up sent late in a session gets the full allowance.
+    this.clearTurnTimer();
+    this.turnTimer = setTimeout(() => {
+      if (this.run.status !== "running") return;
+      failRun(this.run, `Agent timed out after ${Math.round(AGENT_TIMEOUT_MS / 1000)}s`);
+      this.proc?.kill("SIGTERM");
+    }, AGENT_TIMEOUT_MS);
+    const id = randomUUID();
+    this.promptIds.add(id);
+    this.send({ id, type: "prompt", message, streamingBehavior: "followUp" });
+  }
+
+  private clearTurnTimer() {
+    if (this.turnTimer) clearTimeout(this.turnTimer);
+    this.turnTimer = undefined;
   }
 
   private send(obj: Record<string, unknown>) {
-    this.proc?.stdin.write(JSON.stringify(obj) + "\n");
+    if (!this.proc || this.exited || !this.proc.stdin.writable) return;
+    this.proc.stdin.write(JSON.stringify(obj) + "\n");
+  }
+
+  private currentMessage(): ChatMessage | undefined {
+    return this.currentAssistantId ? this.run.chat.find((m) => m.id === this.currentAssistantId) : undefined;
+  }
+
+  /** Append model text to this prompt's reply, starting the reply if needed. */
+  private writeText(textValue: string) {
+    if (!textValue) return;
+    if (!this.currentAssistantId) {
+      this.currentAssistantId = appendChat(this.run, "assistant", "", true).id;
+    } else if (this.needsSeparator) {
+      // One prompt can produce several model messages (text, tool calls, more
+      // text). Keep them as separate paragraphs so "…done." and "## Heading"
+      // do not run together into one line.
+      appendDelta(this.run, this.currentAssistantId, "\n\n");
+    }
+    this.needsSeparator = false;
+    appendDelta(this.run, this.currentAssistantId, textValue);
+  }
+
+  /** The prompt is over (successfully or not): settle the reply and the status. */
+  private finishTurn() {
+    this.clearTurnTimer();
+    const msg = this.currentMessage();
+    if (msg) {
+      msg.pending = false;
+      // Sources gathered after the reply started but before any later text.
+      if (this.run.pendingRefs.length) {
+        msg.references = [...(msg.references || []), ...this.run.pendingRefs.splice(0)];
+        emit(this.run, { type: "message_refs", id: msg.id, references: msg.references });
+      }
+    }
+    this.run.pendingRefs.length = 0;
+    if (this.lastModelError) {
+      failRun(this.run, `The model request failed: ${this.lastModelError}`);
+    } else if (!msg?.text.trim() && !this.run.artifacts.length) {
+      failRun(this.run, "The agent finished without producing a response.");
+    } else {
+      this.run.error = undefined;
+      setStatus(this.run, "done", "Steelman complete");
+    }
   }
 
   private handleLine(line: string) {
     let evt: any;
     try { evt = JSON.parse(line); } catch { return; }
+    if (!evt || typeof evt !== "object") return;
 
     if (evt.type === "response" && evt.command === "get_state" && evt.data?.sessionId) {
       this.run.piSessionId = evt.data.sessionId;
+      this.run.obsUrl = obsUrlFor(this.run.id, this.run.piSessionId);
       emit(this.run, { type: "obs", obsUrl: this.run.obsUrl, piSessionId: this.run.piSessionId });
+      return;
+    }
+
+    // pi answers every command. A rejected prompt (no API key, unknown model,
+    // …) produces no agent events at all, so without this the run would sit at
+    // "running" until the timeout.
+    if (evt.type === "response" && evt.success === false && (evt.command === "prompt" || this.promptIds.has(evt.id))) {
+      this.clearTurnTimer();
+      if (this.run.status === "running" || this.run.status === "starting") {
+        failRun(this.run, `The agent rejected the request: ${evt.error || "unknown error"}`);
+      }
       return;
     }
 
     if (evt.type === "extension_ui_request") return;
 
     if (evt.type === "agent_start") {
+      this.lastModelError = undefined;
       setStatus(this.run, "running", "Analyzing thesis");
       return;
     }
+    if (evt.type === "auto_retry_start") {
+      this.lastModelError = undefined;
+      setStatus(this.run, "running", `Model request failed; retrying (${evt.attempt ?? "?"}/${evt.maxAttempts ?? "?"})`);
+      return;
+    }
+    if (evt.type === "auto_retry_end") {
+      if (evt.success === false) {
+        this.lastModelError = evt.finalError || this.lastModelError || "the model provider returned an error";
+        if (this.run.status === "running") this.finishTurn();
+      }
+      return;
+    }
     if (evt.type === "agent_end") {
-      const msg = this.currentAssistantId ? this.run.chat.find((m) => m.id === this.currentAssistantId) : undefined;
-      if (msg) msg.pending = false;
-      setStatus(this.run, "done", "Steelman complete");
+      // pi is about to retry a failed model call: the prompt is not finished.
+      if (evt.willRetry) {
+        setStatus(this.run, "running", "Model request failed; retrying");
+        return;
+      }
+      if (this.run.status === "running") this.finishTurn();
       return;
     }
     if (evt.type === "message_update") {
       const delta = evt.assistantMessageEvent;
       if (!delta) return;
       if (delta.type === "text_delta" && delta.delta) {
-        if (!this.currentAssistantId) this.currentAssistantId = appendChat(this.run, "assistant", "", true).id;
-        appendDelta(this.run, this.currentAssistantId, delta.delta);
+        this.sawDelta = true;
+        this.writeText(delta.delta);
       }
       if (delta.type === "thinking_delta" && delta.delta) {
         emit(this.run, { type: "thought_delta", delta: delta.delta });
@@ -380,10 +529,14 @@ class PiRpcAgent {
       return;
     }
     if (evt.type === "message_end" && evt.message?.role === "assistant") {
-      const text = extractAssistantText(evt.message);
-      if (!this.currentAssistantId && text) appendChat(this.run, "assistant", text);
-      const msg = this.currentAssistantId ? this.run.chat.find((m) => m.id === this.currentAssistantId) : undefined;
-      if (msg) msg.pending = false;
+      const failed = evt.message.stopReason === "error";
+      this.lastModelError = failed ? String(evt.message.errorMessage || "the model provider returned an error") : undefined;
+      // Providers that do not stream deliver the whole text here.
+      if (!this.sawDelta && !failed) this.writeText(extractAssistantText(evt.message));
+      this.sawDelta = false;
+      // The reply stays "in progress" until agent_end: tool calls and sources
+      // that follow still belong to it.
+      if (this.currentMessage()?.text) this.needsSeparator = true;
       return;
     }
     if (evt.type === "tool_execution_start") {
@@ -403,8 +556,6 @@ class PiRpcAgent {
     }
   }
 }
-
-function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 
 function contentText(content: any): string {
   if (!content) return "";
@@ -446,22 +597,34 @@ function subscribe(run: Run) {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
       "connection": "keep-alive",
-      "access-control-allow-origin": "*",
     },
   });
 }
 
 async function handle(req: Request): Promise<Response> {
+  try {
+    return withCors(req, await route(req));
+  } catch (err) {
+    if (err instanceof HttpError) return withCors(req, json({ error: err.message }, err.status));
+    console.error("request failed:", err);
+    return withCors(req, json({ error: "internal error" }, 500));
+  }
+}
+
+async function route(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const method = req.method.toUpperCase();
 
   if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: {
-      "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET, POST, OPTIONS",
       "access-control-allow-headers": "Authorization, Content-Type",
     }});
   }
+
+  // A browser on another site may not drive this API, whatever it sends.
+  const origin = req.headers.get("origin");
+  if (origin && method !== "GET" && !originAllowed(origin)) throw new HttpError(403, "origin not allowed");
 
   if (url.pathname === "/health") return json({ ok: true, app: "steelman", runs: runs.size });
 
@@ -495,9 +658,15 @@ async function handle(req: Request): Promise<Response> {
     const body = await parseJson(req);
     const message = String(body.message || "").trim();
     if (!message) return json({ error: "message is required" }, 400);
+    // The agent process may be gone (finished badly, timed out, crashed).
+    // Say so instead of accepting a message nobody will answer.
+    if (!run.agent?.alive) {
+      return json({ error: "This run's agent is no longer running. Start a new thesis to continue.", run: snapshot(run) }, 409);
+    }
     appendChat(run, "user", message);
+    run.error = undefined;
     setStatus(run, "running", "Queued follow-up");
-    await run.agent?.prompt(message);
+    await run.agent.prompt(message);
     return json({ run: snapshot(run) });
   }
 
@@ -508,6 +677,7 @@ async function handle(req: Request): Promise<Response> {
     const run = runs.get(artifactMatch[1]);
     if (!run) return json({ error: "run not found" }, 404);
     const body = await parseJson(req);
+    if (Array.isArray(body)) throw new HttpError(400, "artifact must be a JSON object");
     const artifact = addArtifact(run, body);
     return json({ artifact }, 201);
   }
@@ -534,7 +704,12 @@ Bun.serve({
   // Keep SSE connections alive rather than letting Bun's default 10s idle
   // timeout sever the UI before final artifacts/chat arrive.
   idleTimeout: 255,
+  development: false,
   fetch: handle,
+  error(err) {
+    console.error("unhandled error:", err);
+    return json({ error: "internal error" }, 500);
+  },
 });
 console.log(`Steelman server listening on http://${HOST}:${PORT}`);
 console.log("Mode: pi-rpc");
