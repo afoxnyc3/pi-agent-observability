@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { ARTIFACT_KINDS, cleanRef } from "../shared/protocol.ts";
 
 const SYSTEM_PROMPT_FILE = "STEELMAN_AGENT_SYSTEM_PROMPT.md";
 
@@ -26,25 +27,7 @@ function loadSystemPrompt(): string {
   return "You are the Investment Steelman Agent. Produce the strongest credible counterargument to the user's investment thesis. Cite sources inline with markdown links and aggressively emit supporting artifacts via steelman_emit_artifact (minimum 3, preferably one per section).";
 }
 
-const ArtifactKind = Type.Union([
-  Type.Literal("text"),
-  Type.Literal("table"),
-  Type.Literal("bar-chart"),
-  Type.Literal("pie-chart"),
-  Type.Literal("html"),
-  Type.Literal("trend"),
-  Type.Literal("scorecard"),
-  Type.Literal("risk-map"),
-]);
-
-function cleanRef(ref: string): string {
-  return String(ref || "artifact")
-    .replace(/^@+/, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64) || "artifact";
-}
+const ArtifactKind = Type.Union(ARTIFACT_KINDS.map((kind) => Type.Literal(kind)));
 
 function runCommand(command: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<{ ok: boolean; text: string; code: number | null }> {
   return new Promise((resolve) => {

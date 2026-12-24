@@ -5,53 +5,14 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { OBS_AUTH_TOKEN, OBS_SERVER_URL, RUNS_DIR } from "./config.ts";
+import { cleanRef, type Artifact, type ArtifactKind, type ChatMessage, type ProductEvent, type Reference, type Role, type RunSnapshot } from "../../shared/protocol.ts";
 
-export type Role = "user" | "assistant" | "system";
-export type ArtifactKind = "text" | "table" | "bar-chart" | "pie-chart" | "html" | "trend" | "scorecard" | "risk-map";
-
-export interface ChatMessage {
-  id: string;
-  role: Role;
-  text: string;
-  ts: string;
-  pending?: boolean;
-  references?: Reference[];
-}
-
-export interface Artifact {
-  id: string;
-  ref: string;
-  kind: ArtifactKind;
-  title: string;
-  summary?: string;
-  data?: unknown;
-  markdown?: string;
-  html?: string;
-  createdAt: string;
-}
-
-export interface Reference {
-  url: string;
-  title: string;
-  source?: string;
-}
-
-export interface Run {
-  id: string;
-  thesis: string;
-  status: "starting" | "running" | "done" | "error";
-  createdAt: string;
-  updatedAt: string;
-  chat: ChatMessage[];
-  artifacts: Artifact[];
-  references: Reference[];
+/** A live run: its wire snapshot plus server-only state. */
+export interface Run extends RunSnapshot {
   // refs collected before the response they belong to has started streaming;
   // flushed onto the assistant message by appendChat. Not serialized.
   pendingRefs: Reference[];
   events: ProductEvent[];
-  obsUrl: string;
-  piSessionId?: string;
-  error?: string;
   agent?: RunAgent;
 }
 
@@ -59,20 +20,6 @@ export interface Run {
 export interface RunAgent {
   prompt(message: string): Promise<void>;
 }
-
-export type ProductEvent =
-  | { type: "run"; run: RunSnapshot }
-  | { type: "chat"; message: ChatMessage }
-  | { type: "chat_delta"; id: string; delta: string }
-  | { type: "thought_delta"; delta: string }
-  | { type: "artifact"; artifact: Artifact }
-  | { type: "message_refs"; id: string; references: Reference[] }
-  | { type: "status"; status: Run["status"]; message?: string }
-  | { type: "tool"; phase: "start" | "update" | "end"; name: string; toolCallId?: string; text?: string; isError?: boolean }
-  | { type: "obs"; obsUrl: string; piSessionId?: string }
-  | { type: "error"; message: string };
-
-export type RunSnapshot = Omit<Run, "agent" | "events" | "pendingRefs">;
 
 export const runs = new Map<string, Run>();
 const subscribers = new Map<string, Set<ReadableStreamDefaultController<Uint8Array>>>();
@@ -167,10 +114,6 @@ export function addReferences(run: Run, incoming: Array<Partial<Reference>>): Re
     run.pendingRefs.push(...fresh);
   }
   return run.references;
-}
-
-function cleanRef(value: string): string {
-  return String(value).replace(/^@+/, "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "artifact";
 }
 
 function persistRun(run: Run) {

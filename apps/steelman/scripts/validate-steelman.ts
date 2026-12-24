@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { ARTIFACT_KINDS } from "../shared/protocol.ts";
 
 const PORT = Number(process.env.STEELMAN_PORT || 45210);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -57,7 +58,7 @@ async function main() {
     assert(snapshot.status === "done", `expected done, got ${snapshot.status}`);
     assert(snapshot.chat.some((m: any) => m.role === "assistant" && /@[a-zA-Z0-9_-]+/.test(m.text)), "assistant references an emitted artifact");
     assert(snapshot.artifacts.length >= 3, "at least three artifacts emitted");
-    assert(snapshot.artifacts.every((a: any) => ["table", "bar-chart", "pie-chart", "text", "html", "trend", "scorecard", "risk-map"].includes(a.kind)), "valid artifact kinds emitted");
+    assert(snapshot.artifacts.every((a: any) => (ARTIFACT_KINDS as readonly string[]).includes(a.kind)), "valid artifact kinds emitted");
     console.log("[T3] real pi-rpc run produced chat refs and artifacts");
 
     const followRes = await fetch(`${BASE_URL}/api/runs/${run.id}/messages`, {
