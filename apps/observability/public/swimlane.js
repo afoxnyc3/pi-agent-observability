@@ -45,75 +45,75 @@ window.__pulseColorFor = pulseColorFor;
 const swimlaneContainer = document.getElementById("swimlane-container");
 const swimlaneEmpty = document.getElementById("swimlane-empty");
 
-// ─── Hooks called from app.js ────────────────────────────────────────────────
+// ─── View interface (registered for app.js; see OBS.views there) ────────────
 
-window.__swimlaneOnView = function() {
-  for (const [sid, lane] of LANES) {
-    const sess = STATE.sessions.find(s => s.session_id === sid);
-    if (sess) lane.session = sess;
-  }
-  renderAllLanes();
-};
+O.views.swimlane = {
+  onView() {
+    for (const [sid, lane] of LANES) {
+      const sess = STATE.sessions.find(s => s.session_id === sid);
+      if (sess) lane.session = sess;
+    }
+    renderAllLanes();
+  },
 
-window.__swimlaneOnSessions = function() {
-  for (const s of STATE.sessions) {
-    if (LANES.has(s.session_id)) LANES.get(s.session_id).session = s;
-  }
-  renderAllLanes();
-};
+  onSessions() {
+    for (const s of STATE.sessions) {
+      if (LANES.has(s.session_id)) LANES.get(s.session_id).session = s;
+    }
+    renderAllLanes();
+  },
 
-window.__swimlaneOnReconnect = function() {
-  swimlaneSSEResynced = false;
-  resyncAllLanes().then(() => { swimlaneSSEResynced = true; });
-};
+  onReconnect() {
+    swimlaneSSEResynced = false;
+    resyncAllLanes().then(() => { swimlaneSSEResynced = true; });
+  },
 
-window.__swimlaneOnEvent = function(evt) { routeSSEEvent(evt); };
+  onEvent(evt) { routeSSEEvent(evt); },
 
-window.__swimlaneIsSelected = sid => LANES.has(sid);
+  isSelected: sid => LANES.has(sid),
 
-window.__swimlaneToggle = function(sid) {
-  if (LANES.has(sid)) {
-    destroyLane(sid);
-  } else {
+  toggle(sid) {
+    if (LANES.has(sid)) {
+      destroyLane(sid);
+    } else {
+      createLane(sid);
+      window.__OBS_STATE?.ackd?.add(sid);
+    }
+    renderSessions();
+    renderAllLanes();
+    saveURLState();
+  },
+
+  ensureLane(sid) {
+    if (!sid || LANES.has(sid)) return;
     createLane(sid);
-    window.__OBS_STATE?.ackd?.add(sid);
-  }
-  renderSessions();
-  renderAllLanes();
-  saveURLState();
-};
+    renderSessions();
+    renderAllLanes();
+    saveURLState();
+  },
 
-window.__swimlaneEnsureLane = function(sid) {
-  if (!sid || LANES.has(sid)) return;
-  createLane(sid);
-  renderSessions();
-  renderAllLanes();
-  saveURLState();
-};
+  getLanes: () => Array.from(LANES.keys()),
 
-window.__swimlaneGetLanes = () => Array.from(LANES.keys());
+  // sid → { events, … } for cross-view lookups (copyEvent)
+  getAll: () => LANES,
 
-window.__swimlaneStatsUpdate = function(sid, stats) {
-  const lane = LANES.get(sid);
-  if (!lane) return;
-  lane.costStr = `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
-  updateLaneHeader(sid);
-};
+  statsUpdate(sid, stats) {
+    const lane = LANES.get(sid);
+    if (!lane) return;
+    lane.costStr = `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
+    updateLaneHeader(sid);
+  },
 
-window.__swimlaneFilterChange = function() {};
+  autoAddChange(val) { autoAddLanes = val; },
 
-window.__swimlaneAutoAddChange = function(val) { autoAddLanes = val; };
-
-// Expose lanes for cross-IIFE access (copyEvent)
-window.__swimlaneGetAll = () => LANES;
-
-// Re-pin every sticky lane to its bottom. Called by app.js after a layout-mode
-// flip changes row heights underfoot. Cheap to call — a no-op for non-sticky
-// lanes, idempotent for sticky ones.
-window.__swimlaneReanchorAll = function() {
-  for (const lane of LANES.values()) {
-    if (lane.stickToBottom !== false) scrollLaneToBottom(lane);
-  }
+  // Re-pin every sticky lane to its bottom. Called by app.js after a layout-mode
+  // flip changes row heights underfoot. Cheap to call — a no-op for non-sticky
+  // lanes, idempotent for sticky ones.
+  reanchorAll() {
+    for (const lane of LANES.values()) {
+      if (lane.stickToBottom !== false) scrollLaneToBottom(lane);
+    }
+  },
 };
 
 // ─── Lane management ─────────────────────────────────────────────────────────
@@ -135,7 +135,7 @@ function createLane(sid) {
     <span class="lane-model">${sess?.model ?? ""}</span>
     <span class="lane-cost" id="lane-cost-${sid}">${costStr}</span>
     <span id="lane-age-${sid}" style="color:var(--muted);font-size:8px;margin-left:auto;"></span>
-    <button class="lane-close" title="Close lane" onclick="event.stopPropagation();window.__swimlaneToggle('${sid}')">×</button>
+    <button class="lane-close" title="Close lane" onclick="event.stopPropagation();window.OBS.views.swimlane.toggle('${sid}')">×</button>
   `;
 
   // Compressed metrics line under the main header: events · in · out · ctx %

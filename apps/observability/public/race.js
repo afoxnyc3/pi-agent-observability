@@ -51,66 +51,69 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && inspector?.classList.contains("open")) closeInspector();
 });
 
-// ─── Hooks called from app.js ────────────────────────────────────────────────
+// ─── View interface (registered for app.js; see OBS.views there) ────────────
 
-window.__raceOnView = function() {
-  for (const [sid, track] of TRACKS) {
-    const sess = STATE.sessions.find(s => s.session_id === sid);
-    if (sess) track.session = sess;
-  }
-  renderAllTracks();
-};
+O.views.race = {
+  onView() {
+    for (const [sid, track] of TRACKS) {
+      const sess = STATE.sessions.find(s => s.session_id === sid);
+      if (sess) track.session = sess;
+    }
+    renderAllTracks();
+  },
 
-window.__raceOnSessions = function() {
-  for (const s of STATE.sessions) {
-    if (TRACKS.has(s.session_id)) TRACKS.get(s.session_id).session = s;
-  }
-  renderAllTracks();
-  renderSessions();
-};
+  onSessions() {
+    for (const s of STATE.sessions) {
+      if (TRACKS.has(s.session_id)) TRACKS.get(s.session_id).session = s;
+    }
+    renderAllTracks();
+    renderSessions();
+  },
 
-window.__raceOnReconnect = function() {
-  raceSSEResynced = false;
-  resyncAllTracks().then(() => { raceSSEResynced = true; });
-};
+  onReconnect() {
+    raceSSEResynced = false;
+    resyncAllTracks().then(() => { raceSSEResynced = true; });
+  },
 
-window.__raceOnEvent = function(evt) { routeSSEEvent(evt); };
+  onEvent(evt) { routeSSEEvent(evt); },
 
-window.__raceIsSelected = sid => TRACKS.has(sid);
+  isSelected: sid => TRACKS.has(sid),
 
-window.__raceToggle = function(sid) {
-  if (TRACKS.has(sid)) destroyTrack(sid);
-  else {
+  toggle(sid) {
+    if (TRACKS.has(sid)) destroyTrack(sid);
+    else {
+      createTrack(sid);
+      window.__OBS_STATE?.ackd?.add(sid);
+    }
+    renderSessions();
+    renderAllTracks();
+    saveURLState();
+  },
+
+  ensureLane(sid) {
+    if (!sid || TRACKS.has(sid)) return;
     createTrack(sid);
-    window.__OBS_STATE?.ackd?.add(sid);
-  }
-  renderSessions();
-  renderAllTracks();
-  saveURLState();
+    renderSessions();
+    renderAllTracks();
+    saveURLState();
+  },
+
+  getLanes: () => Array.from(TRACKS.keys()),
+  getAll: () => TRACKS,
+
+  statsUpdate(sid, stats) {
+    const track = TRACKS.get(sid);
+    if (!track) return;
+    track.costStr = `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
+    renderTrack(sid);
+  },
+
+  autoAddChange(val) { autoAddRaceTracks = val; },
+
+  // Race-only extras
+  getOpenEventId: () => openEventId,
+  closeInspector,
 };
-
-window.__raceEnsureLane = function(sid) {
-  if (!sid || TRACKS.has(sid)) return;
-  createTrack(sid);
-  renderSessions();
-  renderAllTracks();
-  saveURLState();
-};
-
-window.__raceGetLanes = () => Array.from(TRACKS.keys());
-window.__raceGetAll = () => TRACKS;
-window.__raceGetOpenEventId = () => openEventId;
-window.__raceFilterChange = function() {};
-window.__raceAutoAddChange = function(val) { autoAddRaceTracks = val; };
-
-window.__raceStatsUpdate = function(sid, stats) {
-  const track = TRACKS.get(sid);
-  if (!track) return;
-  track.costStr = `$${stats.total_cost.toFixed(4)} · ${fmtTokens(stats.total_tokens)} tk`;
-  renderTrack(sid);
-};
-
-window.__raceCloseInspector = closeInspector;
 
 // ─── Track lifecycle ────────────────────────────────────────────────────────
 

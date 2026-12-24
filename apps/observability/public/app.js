@@ -23,6 +23,24 @@ const STATE = {
 
 window.__OBS_STATE = STATE;
 
+// ─── Multi-session views ────────────────────────────────────────────────────
+//
+// swimlane.js and race.js each register one object here (they load after this
+// file, so every lookup below must tolerate a view that is not there yet):
+//
+//   onView() onSessions() onReconnect() onEvent(evt)
+//   isSelected(sid) toggle(sid) ensureLane(sid) getLanes() getAll()
+//   statsUpdate(sid, stats) autoAddChange(bool)
+//
+// plus view-specific extras (swimlane: reanchorAll; race: getOpenEventId,
+// closeInspector). "single" is rendered by this file and has no entry.
+window.OBS = window.OBS || {};
+const VIEWS = window.OBS.views = {};
+// The registered view for the current STATE.view, if any.
+const activeView = () => VIEWS[STATE.view];
+// Sidebar rows belong to swimlane when it is showing and to race otherwise.
+const laneViewFor = (viewName) => viewName === "swimlane" ? VIEWS.swimlane : VIEWS.race;
+
 // ─── URL state ──────────────────────────────────────────────────────────────
 
 function loadURLState() {
@@ -65,14 +83,14 @@ function saveURLState() {
   if (STATE.showHidden) p.set("show_hidden", "1");
   if (STATE.view === "single" && STATE.selectedSessionId) p.set("sid", STATE.selectedSessionId);
   if (STATE.view === "swimlane") {
-    const lanes = window.__swimlaneGetLanes?.();
+    const lanes = VIEWS.swimlane?.getLanes();
     if (lanes && lanes.length) p.set("lanes", lanes.join(","));
     if (!autoAddLanes()) p.set("auto_add", "0");
   }
   if (STATE.view === "race") {
-    const lanes = window.__raceGetLanes?.();
+    const lanes = VIEWS.race?.getLanes();
     if (lanes && lanes.length) p.set("race_lanes", lanes.join(","));
-    const eid = window.__raceGetOpenEventId?.();
+    const eid = VIEWS.race?.getOpenEventId();
     if (eid) p.set("eid", eid);
     if (!autoAddLanes()) p.set("auto_add", "0");
   }
@@ -372,7 +390,7 @@ window.setMode = function(mode) {
   // 250 ms sticky interval mops up.
   requestAnimationFrame(() => {
     if (STATE.autoScroll && eventView) eventView.scrollTop = eventView.scrollHeight;
-    window.__swimlaneReanchorAll?.();
+    VIEWS.swimlane?.reanchorAll();
   });
   saveURLState();
 };
@@ -387,21 +405,16 @@ window.setView = function(mode) {
   singlePane.style.display = mode === "single" ? "" : "none";
   swimlaneContainer.classList.toggle("active", mode === "swimlane");
   raceContainer?.classList.toggle("active", mode === "race");
-  if (mode !== "race") window.__raceCloseInspector?.();
+  if (mode !== "race") VIEWS.race?.closeInspector();
   if (sessionSubnav) sessionSubnav.style.display = (mode === "single" && STATE.selectedSessionId) ? "flex" : "none";
   autoAddRow.style.display = mode === "swimlane" || mode === "race" ? "" : "none";
   renderSessions();
-  if (mode === "swimlane") {
-    if ((window.__swimlaneGetLanes?.() ?? []).length === 0 && STATE.selectedSessionId) {
-      window.__swimlaneEnsureLane?.(STATE.selectedSessionId);
+  if (mode !== "single") {
+    const view = VIEWS[mode];
+    if ((view?.getLanes() ?? []).length === 0 && STATE.selectedSessionId) {
+      view?.ensureLane(STATE.selectedSessionId);
     }
-    window.__swimlaneOnView?.();
-  }
-  if (mode === "race") {
-    if ((window.__raceGetLanes?.() ?? []).length === 0 && STATE.selectedSessionId) {
-      window.__raceEnsureLane?.(STATE.selectedSessionId);
-    }
-    window.__raceOnView?.();
+    view?.onView();
   }
   if (mode === "single" && STATE.selectedSessionId) {
     setSingleSessionControlsVisible(true);
@@ -432,8 +445,7 @@ async function fetchSessions() {
     STATE.sessionsLoaded = true;
     renderSessions();
     updateBreadcrumb();
-    if (STATE.view === "swimlane") window.__swimlaneOnSessions?.();
-    if (STATE.view === "race") window.__raceOnSessions?.();
+    activeView()?.onSessions();
     // Fetch stats for all visible sessions
     for (const s of sessions) {
       if (!STATE.sessionStats[s.session_id]) fetchSessionStats(s.session_id);
@@ -450,8 +462,7 @@ async function fetchSessionStats(sid) {
     STATE.sessionStats[sid] = stats;
     // Re-render sidebar if this session is visible
     if (STATE.sessions.some(s => s.session_id === sid)) renderSessions();
-    if (STATE.view === "swimlane") window.__swimlaneStatsUpdate?.(sid, stats);
-    if (STATE.view === "race") window.__raceStatsUpdate?.(sid, stats);
+    activeView()?.statsUpdate(sid, stats);
     if (sid === STATE.selectedSessionId) renderAgentSubnav();
   } catch { /* ignore */ }
 }
@@ -477,8 +488,9 @@ function hideSessionFromSidebar(sid) {
   saveHiddenSessions();
   // Drop this session from any open swimlane / race lane so "hide" actually
   // hides it everywhere, not just the sidebar.
-  if (window.__swimlaneIsSelected?.(sid)) window.__swimlaneToggle?.(sid);
-  if (window.__raceIsSelected?.(sid)) window.__raceToggle?.(sid);
+  for (const view of Object.values(VIEWS)) {
+    if (view.isSelected(sid)) view.toggle(sid);
+  }
   if (STATE.view === "single" && STATE.selectedSessionId === sid && !STATE.showHidden) clearSelectedSession();
   else { renderSessions(); saveURLState(); }
 }
@@ -500,8 +512,9 @@ function hideAllVisibleSessions() {
   for (const s of visible) STATE.hiddenSessions.add(s.session_id);
   saveHiddenSessions();
 
-  for (const sid of (window.__swimlaneGetLanes?.() ?? []).slice()) window.__swimlaneToggle?.(sid);
-  for (const sid of (window.__raceGetLanes?.() ?? []).slice()) window.__raceToggle?.(sid);
+  for (const view of Object.values(VIEWS)) {
+    for (const sid of view.getLanes().slice()) view.toggle(sid);
+  }
 
   if (STATE.view === "single" && STATE.selectedSessionId) clearSelectedSession();
   else { renderSessions(); saveURLState(); }
@@ -544,9 +557,7 @@ function renderSessions() {
     const el = document.createElement("div");
     const isSel = STATE.view === "single"
       ? s.session_id === STATE.selectedSessionId
-      : STATE.view === "swimlane"
-        ? window.__swimlaneIsSelected?.(s.session_id)
-        : window.__raceIsSelected?.(s.session_id);
+      : laneViewFor(STATE.view)?.isSelected(s.session_id);
     const hiddenByUser = STATE.hiddenSessions.has(s.session_id);
     const hiddenByAge = isHiddenByAge(s);
     el.className = "session-item" + (isSel ? " selected" : "") + ((hiddenByUser || hiddenByAge) ? " hidden-session" : "");
@@ -563,8 +574,8 @@ function renderSessions() {
     if (STATE.view === "swimlane" || STATE.view === "race") {
       const cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.checked = STATE.view === "swimlane" ? (window.__swimlaneIsSelected?.(s.session_id) ?? false) : (window.__raceIsSelected?.(s.session_id) ?? false);
-      cb.addEventListener("change", () => STATE.view === "swimlane" ? window.__swimlaneToggle?.(s.session_id) : window.__raceToggle?.(s.session_id));
+      cb.checked = laneViewFor(STATE.view)?.isSelected(s.session_id) ?? false;
+      cb.addEventListener("change", () => laneViewFor(STATE.view)?.toggle(s.session_id));
       el.appendChild(cb);
     }
 
@@ -574,10 +585,9 @@ function renderSessions() {
 
     if (STATE.view === "single") {
       el.addEventListener("click", () => selectSession(s.session_id));
-    } else if (STATE.view === "swimlane") {
-      info.addEventListener("click", () => window.__swimlaneToggle?.(s.session_id));
     } else {
-      info.addEventListener("click", () => window.__raceToggle?.(s.session_id));
+      const viewName = STATE.view; // the view this row was rendered for
+      info.addEventListener("click", () => laneViewFor(viewName)?.toggle(s.session_id));
     }
 
     el.appendChild(info);
@@ -601,9 +611,7 @@ function buildMiniSessionItem(s) {
   const el = document.createElement("div");
   const isSel = STATE.view === "single"
     ? s.session_id === STATE.selectedSessionId
-    : STATE.view === "swimlane"
-      ? (window.__swimlaneIsSelected?.(s.session_id) ?? false)
-      : (window.__raceIsSelected?.(s.session_id) ?? false);
+    : (laneViewFor(STATE.view)?.isSelected(s.session_id) ?? false);
   el.className = "session-mini" + (isSel ? " selected" : "");
   el.dataset.sid = s.session_id;
   const name = s.agent_name ?? s.cwd?.split("/").pop() ?? s.session_id;
@@ -616,10 +624,9 @@ function buildMiniSessionItem(s) {
   el.appendChild(dot);
   if (STATE.view === "single") {
     el.addEventListener("click", () => selectSession(s.session_id));
-  } else if (STATE.view === "swimlane") {
-    el.addEventListener("click", () => window.__swimlaneToggle?.(s.session_id));
   } else {
-    el.addEventListener("click", () => window.__raceToggle?.(s.session_id));
+    const viewName = STATE.view; // the view this item was rendered for
+    el.addEventListener("click", () => laneViewFor(viewName)?.toggle(s.session_id));
   }
   return el;
 }
@@ -909,20 +916,13 @@ function applySidebarCollapsed() {
 
 // ─── Copy JSON ─────────────────────────────────────────────────────────────
 
-window.OBS = window.OBS || {};
 window.OBS.copyEvent = function(eventId) {
   // Search single-mode events
   let evt = STATE.events.find(e => e.event_id === eventId);
-  // Search swimlane lanes
-  if (!evt) {
-    for (const [, lane] of window.__swimlaneGetAll?.() ?? []) {
-      evt = lane.events.find(e => e.event_id === eventId);
-      if (evt) break;
-    }
-  }
-  // Search race tracks
-  if (!evt) {
-    for (const [, lane] of window.__raceGetAll?.() ?? []) {
+  // Then swimlane lanes, then race tracks (registration order)
+  for (const view of Object.values(VIEWS)) {
+    if (evt) break;
+    for (const [, lane] of view.getAll()) {
       evt = lane.events.find(e => e.event_id === eventId);
       if (evt) break;
     }
@@ -974,16 +974,14 @@ function connectSSE() {
   es.addEventListener("hello", () => {
     setLive(true);
     STATE.sseReconnectDelay = 1000;
-    if (STATE.view === "swimlane") window.__swimlaneOnReconnect?.();
-    if (STATE.view === "race") window.__raceOnReconnect?.();
+    activeView()?.onReconnect();
   });
   es.addEventListener("event", (msg) => {
     try {
       const evt = JSON.parse(msg.data);
       if (!evt?.event_id) return;
       if (STATE.view === "single") appendEventSingle(evt);
-      else if (STATE.view === "swimlane") window.__swimlaneOnEvent?.(evt);
-      else if (STATE.view === "race") window.__raceOnEvent?.(evt);
+      else activeView()?.onEvent(evt);
     } catch { /* ignore */ }
   });
   es.onerror = () => {
@@ -1004,8 +1002,6 @@ function onFilterChange() {
   updateBreadcrumb();
   updateSSEFilter();
   fetchSessions();
-  if (STATE.view === "swimlane") window.__swimlaneFilterChange?.();
-  if (STATE.view === "race") window.__raceFilterChange?.();
   saveURLState();
 }
 
@@ -1031,8 +1027,7 @@ showHiddenCB.addEventListener("change", () => {
 });
 
 autoAddCB.addEventListener("change", () => {
-  window.__swimlaneAutoAddChange?.(autoAddCB.checked);
-  window.__raceAutoAddChange?.(autoAddCB.checked);
+  for (const view of Object.values(VIEWS)) view.autoAddChange(autoAddCB.checked);
   saveURLState();
 });
 
@@ -1149,7 +1144,7 @@ updateBreadcrumb();
 setTimeout(() => {
   if (window.__restoreLanes && STATE.view === "swimlane") {
     for (const sid of window.__restoreLanes) {
-      window.__swimlaneToggle?.(sid);
+      VIEWS.swimlane?.toggle(sid);
       STATE.ackd.add(sid);
     }
     window.__restoreLanes = null;
@@ -1161,15 +1156,14 @@ setTimeout(() => {
       showHiddenCB.checked = true;
     }
     for (const sid of window.__restoreRaceLanes) {
-      window.__raceToggle?.(sid);
+      VIEWS.race?.toggle(sid);
       STATE.ackd.add(sid);
     }
     window.__restoreRaceLanes = null;
   }
   const restoredAutoAdd = window.__restoreAutoAdd !== undefined ? window.__restoreAutoAdd : autoAddCB.checked;
   autoAddCB.checked = restoredAutoAdd;
-  window.__swimlaneAutoAddChange?.(restoredAutoAdd);
-  window.__raceAutoAddChange?.(restoredAutoAdd);
+  for (const view of Object.values(VIEWS)) view.autoAddChange(restoredAutoAdd);
   window.__restoreAutoAdd = undefined;
 }, 200);
 
