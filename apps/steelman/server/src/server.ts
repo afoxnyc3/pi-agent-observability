@@ -293,13 +293,7 @@ class PiRpcAgent {
       STEELMAN_RUN_ID: this.run.id,
       STEELMAN_APP_URL: BASE_URL,
       STEELMAN_INTERNAL_TOKEN: INTERNAL_TOKEN,
-      OBS_POOL: "product-steelman",
-      OBS_TAG: `product,steelman,run-${this.run.id}`,
-      OBS_NAME: `steelman-${this.run.id}`,
-      // Isolate jiti caches so concurrent product-agent runs do not contend
-      // while compiling the TypeScript extensions.
       JITI_CACHE: "true",
-      JITI_CACHE_DIR: path.join("/tmp", `steelman-jiti-${this.run.id}`),
     };
 
     this.proc = spawn(process.env.STEELMAN_PI_BIN || "pi", args, { cwd: APP_ROOT, env, stdio: ["pipe", "pipe", "pipe"] });
