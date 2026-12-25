@@ -2,14 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { renderMarkdown } from "./markdown";
 
-type Status = "idle" | "starting" | "running" | "done" | "error";
-type Role = "user" | "assistant" | "system";
-type ArtifactKind = "text" | "table" | "bar-chart" | "pie-chart" | "html" | "trend" | "scorecard" | "risk-map";
+import type { Role, RunSnapshot, RunStatus } from "../../shared/protocol";
 
-interface Reference { url: string; title: string; source?: string }
-interface ChatMessage { id: string; role: Role; text: string; ts: string; pending?: boolean; references?: Reference[] }
-interface Artifact { id: string; ref: string; kind: ArtifactKind; title: string; summary?: string; data?: any; markdown?: string; html?: string; createdAt: string }
-interface RunSnapshot { id: string; thesis: string; status: Status; chat: ChatMessage[]; artifacts: Artifact[]; obsUrl: string; piSessionId?: string; error?: string }
+// The UI adds one state of its own: nothing has been started yet.
+type Status = RunStatus | "idle";
 
 const starter = `Bull thesis: Apple is an underappreciated AI distribution winner. The installed base, silicon, privacy posture, and services ecosystem mean on-device AI will accelerate upgrades and services ARPU while margins stay resilient. How valuable was the mac mini "claw" trend to apple?`;
 const thesis = ref(starter);

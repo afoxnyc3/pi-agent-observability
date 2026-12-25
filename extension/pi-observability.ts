@@ -8,6 +8,7 @@ import {
   MAX_ARGS_BYTES,
   MAX_RESULT_BYTES,
   type ObsEventEnvelope,
+  type ObsEventType,
   type SessionStartPayload,
   type SessionShutdownPayload,
   type AgentStartPayload,
@@ -29,8 +30,27 @@ import {
   type SkillDigest,
 } from "../shared/types.ts";
 
-// ━━ Module-scope state ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-let seqCounter = 0;
+// ━━ Session identity ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Everything an envelope needs besides its type and payload.
+interface SessionInfo {
+  sessionId: string;
+  sessionFile?: string;
+  cwd: string;
+  agentName?: string;
+  pool: string;
+  tags: string[];
+  provider?: string;
+  model?: string;
+}
+
+// One live pi session: who it is, where its events go, and the next seq.
+// seq is monotonic per session and shared by regular events and the queue's
+// synthetic overflow error so they can never collide on (session_id, seq).
+interface ActiveSession {
+  info: SessionInfo;
+  queue: EventQueue;
+  nextSeq: number;
+}
 
 // ━━ Helper functions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -128,6 +148,18 @@ function sha256hex(s: string): string {
   return crypto.createHash("sha256").update(s, "utf8").digest("hex");
 }
 
+// pi's camelCase usage record → wire-format UsageSummary.
+function toUsageSummary(u: any): UsageSummary {
+  return {
+    input: u.input ?? 0,
+    output: u.output ?? 0,
+    cache_read: u.cacheRead ?? 0,
+    cache_write: u.cacheWrite ?? 0,
+    total_tokens: u.totalTokens ?? 0,
+    cost_total: u.cost?.total ?? 0,
+  };
+}
+
 // Boot-snapshot fields (system prompt, skills, context files, custom/append
 // prompts) are captured verbatim with no truncation — this event fires once
 // per session and the user explicitly wants full fidelity for audit. Bytes
@@ -212,33 +244,19 @@ function buildSystemPromptOptionsDigest(opts: any): SystemPromptOptionsDigest | 
   return digest;
 }
 
-function createEventEnvelope<T>(
-  type: string,
-  payload: T,
-  sessionInfo: {
-    sessionId: string;
-    sessionFile?: string;
-    cwd: string;
-    agentName?: string;
-    pool: string;
-    tags: string[];
-    provider?: string;
-    model?: string;
-  }
-): ObsEventEnvelope<T> {
-  const seq = seqCounter++;
+function createEventEnvelope<T>(type: ObsEventType, payload: T, info: SessionInfo, seq: number): ObsEventEnvelope<T> {
   return {
     event_id: crypto.randomUUID(),
     ts: new Date().toISOString(),
-    type: type as any,
-    session_id: sessionInfo.sessionId,
-    session_file: sessionInfo.sessionFile,
-    cwd: sessionInfo.cwd,
-    agent_name: sessionInfo.agentName,
-    pool: sessionInfo.pool,
-    tags: sessionInfo.tags,
-    provider: sessionInfo.provider,
-    model: sessionInfo.model,
+    type,
+    session_id: info.sessionId,
+    session_file: info.sessionFile,
+    cwd: info.cwd,
+    agent_name: info.agentName,
+    pool: info.pool,
+    tags: info.tags,
+    provider: info.provider,
+    model: info.model,
     payload,
     seq,
   };
@@ -253,27 +271,23 @@ class EventQueue {
   private backoffMs = 250;
   private maxBackoffMs = 5000;
   private isFlushing = false;
-  private consecutiveFailures = 0;
   private droppedEventsCount = 0;
-  private getNextSeq: () => number;
 
   constructor(
     private serverUrl: string,
     private token: string,
-    private pi: ExtensionAPI,
     private onPostFailed: (err: any) => void,
-    getNextSeq: () => number
-  ) {
-    this.getNextSeq = getNextSeq;
-  }
+    // Builds the one-per-outage "queue overflowed" event; owned by the caller
+    // because only it can allocate a seq.
+    private makeOverflowEvent: () => unknown,
+  ) {}
 
   public push(event: any) {
     if (this.queue.length >= this.maxQueueSize) {
       this.queue.shift(); // Drop oldest
       this.droppedEventsCount++;
       if (this.droppedEventsCount === 1) {
-        const overflowError = this.createOverflowErrorEvent(event.session_id, event.cwd, event.pool, event.tags);
-        this.queue.push(overflowError);
+        this.queue.push(this.makeOverflowEvent());
       }
     }
     this.queue.push(event);
@@ -283,25 +297,6 @@ class EventQueue {
     } else {
       this.scheduleFlush();
     }
-  }
-
-  private createOverflowErrorEvent(sessionId: string, cwd: string, pool: string, tags: string[]): any {
-    return {
-      event_id: crypto.randomUUID(),
-      ts: new Date().toISOString(),
-      type: "error",
-      session_id: sessionId,
-      cwd: cwd,
-      pool: pool,
-      tags: tags,
-      payload: {
-        message: "Extension event queue overflowed. Oldest events dropped.",
-        where: "extension-queue",
-      },
-      // Allocate a real monotonic seq instead of -1 (which would collide on the
-      // server's (session_id, seq) UNIQUE index if overflow recurs).
-      seq: this.getNextSeq(),
-    };
   }
 
   private scheduleFlush() {
@@ -338,11 +333,9 @@ class EventQueue {
 
       // Success! Remove sent items from the queue
       this.queue.splice(0, batch.length);
-      this.consecutiveFailures = 0;
       this.backoffMs = 250;
       this.droppedEventsCount = 0;
     } catch (err) {
-      this.consecutiveFailures++;
       this.onPostFailed(err);
       this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
     } finally {
@@ -404,17 +397,13 @@ export default function (pi: ExtensionAPI) {
     return;
   }
 
-  let queue: EventQueue | null = null;
-  let sessionInfo: {
-    sessionId: string;
-    sessionFile?: string;
-    cwd: string;
-    agentName?: string;
-    pool: string;
-    tags: string[];
-    provider?: string;
-    model?: string;
-  } | null = null;
+  // Null until session_start; every handler that emits bails out while null.
+  let session: ActiveSession | null = null;
+
+  // The single path from a pi hook to the wire: stamp identity + seq, enqueue.
+  function emit<T>(active: ActiveSession, type: ObsEventType, payload: T) {
+    active.queue.push(createEventEnvelope(type, payload, active.info, active.nextSeq++));
+  }
 
   let activeTurnIndex = 0;
   // Rich boot snapshot (system prompt + skills + context files) is emitted
@@ -458,20 +447,47 @@ export default function (pi: ExtensionAPI) {
       tags = process.env.OBS_TAG.split(",").map(t => t.trim()).filter(Boolean);
     }
 
-    // 3. Reset seq counter + boot-snapshot gate
-    seqCounter = 0;
+    // 3. Reset boot-snapshot gate (seq restarts with the new ActiveSession below)
     bootSnapshotEmitted = false;
 
-    // 4. Initialize Queue Manager
-    queue = new EventQueue(
-      serverUrl,
-      token,
-      pi,
-      (err) => {
-        logObs("post_failed", { error: err?.message || String(err) });
-      },
-      () => seqCounter++
-    );
+    // 4. Initialize session identity + queue manager
+    const info: SessionInfo = {
+      sessionId: ctx.sessionManager.getSessionId(),
+      sessionFile: ctx.sessionManager.getSessionFile(),
+      cwd: ctx.cwd,
+      agentName: name,
+      pool,
+      tags,
+      provider: ctx.model?.provider,
+      model: ctx.model?.id,
+    };
+    const active: ActiveSession = {
+      info,
+      nextSeq: 0,
+      queue: new EventQueue(
+        serverUrl,
+        token,
+        (err) => {
+          logObs("post_failed", { error: err?.message || String(err) });
+        },
+        // Deliberately a bare envelope (no agent_name/provider/model/session_file).
+        () => ({
+          event_id: crypto.randomUUID(),
+          ts: new Date().toISOString(),
+          type: "error",
+          session_id: info.sessionId,
+          cwd: info.cwd,
+          pool: info.pool,
+          tags: info.tags,
+          payload: {
+            message: "Extension event queue overflowed. Oldest events dropped.",
+            where: "extension-queue",
+          },
+          seq: active.nextSeq++,
+        }),
+      ),
+    };
+    session = active;
 
     if (!token) {
       // Loud, single-line warning. Server will 401 every POST otherwise.
@@ -501,28 +517,16 @@ export default function (pi: ExtensionAPI) {
       logObs(connected ? "server_connected" : "server_unreachable", { server_url: serverUrl });
     })();
 
-    // 5. Initialize session info
-    sessionInfo = {
-      sessionId: ctx.sessionManager.getSessionId(),
-      sessionFile: ctx.sessionManager.getSessionFile(),
-      cwd: ctx.cwd,
-      agentName: name,
-      pool,
-      tags,
-      provider: ctx.model?.provider,
-      model: ctx.model?.id,
-    };
-
-    // 6. Log boot
+    // 5. Log boot
     logObs("obs boot", { serverUrl, pool, tags, agentName: name });
 
-    // 7. Emit session_start event
+    // 6. Emit session_start event
     const startPayload: SessionStartPayload = {
       reason: event.reason,
       pi_version: (pi as any).version || undefined,
       previous_session_file: event.previousSessionFile,
     };
-    queue.push(createEventEnvelope("session_start", startPayload, sessionInfo));
+    emit(active, "session_start", startPayload);
   });
 
   // ━━ before_agent_start (agent_start) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -532,12 +536,12 @@ export default function (pi: ExtensionAPI) {
   // files, and skills (including their file contents). This is the canonical
   // audit record for "what was the agent told before this turn".
   pi.on("before_agent_start", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     const payload: AgentStartPayload = {
       prompt: event.prompt ?? "",
       images_count: event.images ? event.images.length : 0,
-      session_id: sessionInfo.sessionId,
-      session_file: sessionInfo.sessionFile,
+      session_id: session.info.sessionId,
+      session_file: session.info.sessionFile,
     };
     if (!bootSnapshotEmitted) {
       const sys = event.systemPrompt ?? "";
@@ -550,54 +554,44 @@ export default function (pi: ExtensionAPI) {
       payload.system_prompt_options = buildSystemPromptOptionsDigest(event.systemPromptOptions);
       bootSnapshotEmitted = true;
     }
-    queue.push(createEventEnvelope("agent_start", payload, sessionInfo));
+    emit(session, "agent_start", payload);
   });
 
   // ━━ agent_end ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("agent_end", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     const payload: AgentEndPayload = {
       message_count: event.messages ? event.messages.length : 0,
     };
-    queue.push(createEventEnvelope("agent_end", payload, sessionInfo));
+    emit(session, "agent_end", payload);
   });
 
   // ━━ turn_start ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("turn_start", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     activeTurnIndex = event.turnIndex;
     turnStartTimes.set(event.turnIndex, Date.now());
     const payload: TurnStartPayload = {
       turn_index: event.turnIndex,
     };
-    queue.push(createEventEnvelope("turn_start", payload, sessionInfo));
+    emit(session, "turn_start", payload);
   });
 
   // ━━ turn_end ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("turn_end", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
-    let usage: UsageSummary | undefined = undefined;
-    if (event.message?.usage) {
-      const u = event.message.usage;
-      usage = {
-        input: u.input ?? 0,
-        output: u.output ?? 0,
-        cache_read: u.cacheRead ?? 0,
-        cache_write: u.cacheWrite ?? 0,
-        total_tokens: u.totalTokens ?? 0,
-        cost_total: u.cost?.total ?? 0,
-      };
-    }
+    if (!session) return;
+    const turnUsage = (event.message as any)?.usage;
+    const usage: UsageSummary | undefined = turnUsage ? toUsageSummary(turnUsage) : undefined;
     const payload: TurnEndPayload = {
       turn_index: event.turnIndex,
       usage,
     };
-    queue.push(createEventEnvelope("turn_end", payload, sessionInfo));
+    emit(session, "turn_end", payload);
   });
 
   // ━━ message_start (user_message) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("message_start", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     if (event.message?.role !== "user") return;
 
     const { text, images_count } = extractUserMessage(event.message.content);
@@ -605,7 +599,7 @@ export default function (pi: ExtensionAPI) {
       text: truncateToBytes(text, MAX_TEXT_FIELD).text,
       images_count,
     };
-    queue.push(createEventEnvelope("user_message", payload, sessionInfo));
+    emit(session, "user_message", payload);
   });
 
   // First-token timing for TTFT — we watch streaming deltas only to record
@@ -623,7 +617,7 @@ export default function (pi: ExtensionAPI) {
 
   // ━━ message_end (assistant_message & thinking) ━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("message_end", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     if (event.message?.role !== "assistant") return;
 
     let text = "";
@@ -649,25 +643,8 @@ export default function (pi: ExtensionAPI) {
     text = truncateToBytes(text.trim(), MAX_TEXT_FIELD).text;
     thinking = truncateToBytes(thinking.trim(), MAX_TEXT_FIELD).text;
 
-    let usage: UsageSummary = {
-      input: 0,
-      output: 0,
-      cache_read: 0,
-      cache_write: 0,
-      total_tokens: 0,
-      cost_total: 0,
-    };
-    if (event.message.usage) {
-      const u = event.message.usage;
-      usage = {
-        input: u.input ?? 0,
-        output: u.output ?? 0,
-        cache_read: u.cacheRead ?? 0,
-        cache_write: u.cacheWrite ?? 0,
-        total_tokens: u.totalTokens ?? 0,
-        cost_total: u.cost?.total ?? 0,
-      };
-    }
+    // A missing usage record maps to all-zero, same as an empty one.
+    const usage: UsageSummary = toUsageSummary(event.message.usage ?? {});
 
     const startTs = turnStartTimes.get(activeTurnIndex);
     const firstTs = firstTokenTimes.get(activeTurnIndex);
@@ -701,19 +678,19 @@ export default function (pi: ExtensionAPI) {
       turn_index: activeTurnIndex,
     };
 
-    queue.push(createEventEnvelope("assistant_message", payload, sessionInfo));
+    emit(session, "assistant_message", payload);
 
     if (thinking) {
       const thinkingPayload: ThinkingPayload = {
         text: thinking,
       };
-      queue.push(createEventEnvelope("thinking", thinkingPayload, sessionInfo));
+      emit(session, "thinking", thinkingPayload);
     }
   });
 
   // ━━ tool_call (do NOT block) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("tool_call", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     const { args, truncated } = truncateArgs(event.input || {});
     const payload: ToolCallPayload = {
       tool_call_id: event.toolCallId,
@@ -721,12 +698,12 @@ export default function (pi: ExtensionAPI) {
       args,
       args_truncated: truncated,
     };
-    queue.push(createEventEnvelope("tool_call", payload, sessionInfo));
+    emit(session, "tool_call", payload);
   });
 
   // ━━ tool_result (do NOT modify) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("tool_result", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     let content_text = "";
     if (Array.isArray(event.content)) {
       for (const block of event.content) {
@@ -757,15 +734,15 @@ export default function (pi: ExtensionAPI) {
       is_error: event.isError === true,
       details_summary,
     };
-    queue.push(createEventEnvelope("tool_result", payload, sessionInfo));
+    emit(session, "tool_result", payload);
   });
 
   // ━━ model_select ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("model_select", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
 
-    sessionInfo.provider = event.model.provider;
-    sessionInfo.model = event.model.id;
+    session.info.provider = event.model.provider;
+    session.info.model = event.model.id;
 
     const payload: ModelChangePayload = {
       provider: event.model.provider,
@@ -774,12 +751,12 @@ export default function (pi: ExtensionAPI) {
       previous_model: event.previousModel?.id,
       source: event.source ?? "set",
     };
-    queue.push(createEventEnvelope("model_change", payload, sessionInfo));
+    emit(session, "model_change", payload);
   });
 
   // ━━ session_compact ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("session_compact", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     const ce = event.compactionEntry;
     const payload: CompactionPayload = {
       reason: event.fromExtension ? "manual" : "auto",
@@ -787,12 +764,12 @@ export default function (pi: ExtensionAPI) {
       first_kept_entry_id: ce?.firstKeptEntryId ?? "",
       summary_preview: truncateToBytes(ce?.summary ?? "", 2000).text,
     };
-    queue.push(createEventEnvelope("compaction", payload, sessionInfo));
+    emit(session, "compaction", payload);
   });
 
   // ━━ session_tree ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("session_tree", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
     const se = event.summaryEntry;
     const payload: BranchNavPayload = {
       from_id: event.oldLeafId ?? "",
@@ -800,18 +777,18 @@ export default function (pi: ExtensionAPI) {
       has_summary: !!se,
       summary_preview: se ? truncateToBytes(se.summary ?? "", 2000).text : undefined,
     };
-    queue.push(createEventEnvelope("branch_nav", payload, sessionInfo));
+    emit(session, "branch_nav", payload);
   });
 
   // ━━ session_shutdown ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   pi.on("session_shutdown", async (event, _ctx) => {
-    if (!queue || !sessionInfo) return;
+    if (!session) return;
 
     const shutdownPayload: SessionShutdownPayload = {
       reason: event.reason,
     };
-    queue.push(createEventEnvelope("session_shutdown", shutdownPayload, sessionInfo));
+    emit(session, "session_shutdown", shutdownPayload);
 
-    await queue.stop();
+    await session.queue.stop();
   });
 }

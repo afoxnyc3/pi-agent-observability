@@ -1,12 +1,15 @@
 /**
- * db.ts — SQLite schema + prepared queries for Pi Observability server.
+ * db.ts — SQLite-backed event store for the Pi Observability server.
+ *
+ * `openStore()` is the only export: callers work in ObsEvent / SessionSummary
+ * terms and never see SQL, prepared statements, or row shapes.
  *
  * Schema matches SPEC.md §Storage exactly, plus the (session_id, seq) UNIQUE
  * constraint required by the wire contract.
  */
 
 import { Database } from "bun:sqlite";
-import type { ObsEvent, SessionSummary, HealthResponse } from "../../shared/types.js";
+import type { ObsEvent, SessionSummary } from "../../shared/types.js";
 
 // ─── Schema ─────────────────────────────────────────────────────────────────
 
@@ -45,43 +48,56 @@ CREATE INDEX IF NOT EXISTS idx_events_pool ON events(pool);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 `;
 
-// ─── Types ──────────────────────────────────────────────────────────────────
+// ─── Public interface ───────────────────────────────────────────────────────
 
-export interface PreparedQueries {
-  insertEvent: ReturnType<Database["query"]>;
-  upsertSession: ReturnType<Database["query"]>;
-  upsertSessionNoBump: ReturnType<Database["query"]>;
-  listSessions: ReturnType<Database["query"]>;
-  getSessionEvents: ReturnType<Database["query"]>;
-  getSessionEventsSince: ReturnType<Database["query"]>;
-  getSessionStats: ReturnType<Database["query"]>;
-  countTotals: ReturnType<Database["query"]>;
+export interface SessionStats {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_cost: number;
+  error_count: number;
+  latest_input: number | null;
+  latest_ts: string | null;
 }
+
+export interface Store {
+  /** Persist one event and fold it into its session. False if it was a duplicate. */
+  ingest(event: ObsEvent): boolean;
+  /** Sessions by most recent activity. Empty pool/tag means "any". */
+  listSessions(filter: { pool: string; tag: string; limit: number }): SessionSummary[];
+  /** The latest `limit` events (optionally only those with seq < beforeSeq), in ascending seq order. */
+  eventsBefore(sessionId: string, opts: { beforeSeq: number | null; type: string; limit: number }): ObsEvent[];
+  /** Events with seq > sinceSeq, in ascending seq order. */
+  eventsSince(sessionId: string, opts: { sinceSeq: number; type: string; limit: number }): ObsEvent[];
+  sessionStats(sessionId: string): SessionStats;
+  totals(): { events_total: number; sessions_total: number };
+}
+
+type Params = Record<string, string | number | null>;
 
 // ─── Init ───────────────────────────────────────────────────────────────────
 
-export function createDb(path: string): Database {
+export function openStore(path: string): Store {
   const db = new Database(path);
   db.run("PRAGMA journal_mode = WAL");
   db.run("PRAGMA busy_timeout = 5000");
   db.run(SCHEMA);
-  return db;
-}
 
-export function prepare(db: Database): PreparedQueries {
   // ── Insert event (idempotent) ───────────────────────────────────────────
-  const insertEvent = db.query(`
+  const insertEvent = db.query<unknown, Params>(`
     INSERT OR IGNORE INTO events
       (event_id, session_id, seq, ts, type, pool, tags_json, payload_json, provider, model)
     VALUES
       ($event_id, $session_id, $seq, $ts, $type, $pool, $tags_json, $payload_json, $provider, $model)
   `);
 
-  // ── Upsert session (bumps event_count) ──────────────────────────────────
+  // ── Upsert session ─────────────────────────────────────────────────────
   //
   // COALESCE logic: don't overwrite non-null existing fields with null
   // incoming values. Tags are merged via UNION to accumulate unique tags.
-  const upsertSession = db.query(`
+  // A duplicate event still refreshes session metadata but must not bump
+  // event_count, hence the two variants.
+  const upsertSessionSql = (bumpEventCount: boolean) => `
     INSERT INTO sessions
       (session_id, pool, agent_name, cwd, session_file, provider, model, first_ts, last_ts, event_count, tags_json)
     VALUES
@@ -94,8 +110,8 @@ export function prepare(db: Database): PreparedQueries {
       provider     = COALESCE(excluded.provider,     sessions.provider),
       model        = COALESCE(excluded.model,        sessions.model),
       first_ts     = COALESCE(sessions.first_ts,     excluded.last_ts),
-      last_ts      = MAX(excluded.last_ts,           sessions.last_ts),
-      event_count  = sessions.event_count + 1,
+      last_ts      = MAX(excluded.last_ts,           sessions.last_ts),${bumpEventCount ? `
+      event_count  = sessions.event_count + 1,` : ""}
       tags_json    = (
         SELECT json_group_array(DISTINCT value)
         FROM (
@@ -104,35 +120,12 @@ export function prepare(db: Database): PreparedQueries {
           SELECT value FROM json_each(excluded.tags_json)
         )
       )
-  `);
-
-  // ── Upsert session without bumping event_count (duplicate events) ──────
-  const upsertSessionNoBump = db.query(`
-    INSERT INTO sessions
-      (session_id, pool, agent_name, cwd, session_file, provider, model, first_ts, last_ts, event_count, tags_json)
-    VALUES
-      ($session_id, $pool, $agent_name, $cwd, $session_file, $provider, $model, $ts, $ts, 1, $tags_json)
-    ON CONFLICT(session_id) DO UPDATE SET
-      pool         = COALESCE(excluded.pool,         sessions.pool),
-      agent_name   = COALESCE(excluded.agent_name,   sessions.agent_name),
-      cwd          = COALESCE(excluded.cwd,          sessions.cwd),
-      session_file = COALESCE(excluded.session_file, sessions.session_file),
-      provider     = COALESCE(excluded.provider,     sessions.provider),
-      model        = COALESCE(excluded.model,        sessions.model),
-      first_ts     = COALESCE(sessions.first_ts,     excluded.last_ts),
-      last_ts      = MAX(excluded.last_ts,           sessions.last_ts),
-      tags_json    = (
-        SELECT json_group_array(DISTINCT value)
-        FROM (
-          SELECT value FROM json_each(sessions.tags_json)
-          UNION
-          SELECT value FROM json_each(excluded.tags_json)
-        )
-      )
-  `);
+  `;
+  const upsertSession = db.query<unknown, Params>(upsertSessionSql(true));
+  const upsertSessionNoBump = db.query<unknown, Params>(upsertSessionSql(false));
 
   // ── List sessions (with optional pool/tag/since/limit filters) ──────────
-  const listSessions = db.query(`
+  const listSessions = db.query<any, Params>(`
     SELECT
       session_id, pool,
       COALESCE(agent_name, '') AS agent_name,
@@ -154,7 +147,7 @@ export function prepare(db: Database): PreparedQueries {
   // ── Get events for a session (backward pagination) ─────────────────────
   // before_seq: return events with seq < before_seq ordered DESC.
   // When before_seq IS NULL, return latest events up to $limit.
-  const getSessionEvents = db.query(`
+  const getSessionEvents = db.query<any, Params>(`
     SELECT
       event_id, session_id, seq, ts, type, pool, tags_json, payload_json, provider, model
     FROM events
@@ -167,7 +160,7 @@ export function prepare(db: Database): PreparedQueries {
 
   // ── Get events since seq (forward resync) ──────────────────────────────
   // since_seq: return events with seq > since_seq ordered ASC.
-  const getSessionEventsSince = db.query(`
+  const getSessionEventsSince = db.query<any, Params>(`
     SELECT
       event_id, session_id, seq, ts, type, pool, tags_json, payload_json, provider, model
     FROM events
@@ -179,7 +172,7 @@ export function prepare(db: Database): PreparedQueries {
   `);
 
   // ── Session stats (cost, tokens, errors) ──────────────────────────────
-  const getSessionStats = db.query(`
+  const getSessionStats = db.query<any, Params>(`
     SELECT
       COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.total_tokens') ELSE 0 END), 0) AS total_tokens,
       COALESCE(SUM(CASE WHEN type = 'assistant_message' THEN json_extract(payload_json, '$.usage.input') ELSE 0 END), 0)        AS input_tokens,
@@ -210,7 +203,7 @@ export function prepare(db: Database): PreparedQueries {
   //
   // The dedicated `cache r` / `cache w` subnav pills still show the cache
   // volume independently for cost-attribution analysis.
-  const getSessionContext = db.query(`
+  const getSessionContext = db.query<any, Params>(`
     SELECT
       (COALESCE(json_extract(payload_json, '$.usage.input'),       0)
      + COALESCE(json_extract(payload_json, '$.usage.cache_read'),  0)
@@ -225,28 +218,59 @@ export function prepare(db: Database): PreparedQueries {
   `);
 
   // ── Totals for /health ──────────────────────────────────────────────────
-  const countTotals = db.query(`
+  const countTotals = db.query<any, []>(`
     SELECT
       (SELECT COUNT(*) FROM events) AS events_total,
       (SELECT COUNT(*) FROM sessions) AS sessions_total
   `);
 
   return {
-    insertEvent,
-    upsertSession,
-    upsertSessionNoBump,
-    listSessions,
-    getSessionEvents,
-    getSessionEventsSince,
-    getSessionStats,
-    getSessionContext,
-    countTotals,
+    ingest(event) {
+      const isNew = insertEvent.run(toRow(event)).changes > 0;
+      (isNew ? upsertSession : upsertSessionNoBump).run(toSessionRow(event));
+      return isNew;
+    },
+
+    listSessions({ pool, tag, limit }) {
+      return listSessions.all({ $pool: pool, $tag: tag, $limit: limit }).map(rowToSession);
+    },
+
+    eventsBefore(sessionId, { beforeSeq, type, limit }) {
+      const rows = getSessionEvents.all({ $session_id: sessionId, $limit: limit, $before_seq: beforeSeq, $type: type });
+      // The query pages backward (seq DESC); callers want display order.
+      return rows.map(rowToEvent).reverse();
+    },
+
+    eventsSince(sessionId, { sinceSeq, type, limit }) {
+      return getSessionEventsSince
+        .all({ $session_id: sessionId, $limit: limit, $since_seq: sinceSeq, $type: type })
+        .map(rowToEvent);
+    },
+
+    sessionStats(sessionId) {
+      const row = getSessionStats.get({ $session_id: sessionId });
+      const ctx = getSessionContext.get({ $session_id: sessionId });
+      return {
+        total_tokens: row.total_tokens ?? 0,
+        input_tokens: row.input_tokens ?? 0,
+        output_tokens: row.output_tokens ?? 0,
+        total_cost: row.total_cost ?? 0,
+        error_count: row.error_count ?? 0,
+        latest_input: ctx?.latest_input ?? null,
+        latest_ts: ctx?.latest_ts ?? null,
+      };
+    },
+
+    totals() {
+      const row = countTotals.get();
+      return { events_total: row.events_total ?? 0, sessions_total: row.sessions_total ?? 0 };
+    },
   };
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-export function toRow(e: ObsEvent): Record<string, unknown> {
+function toRow(e: ObsEvent): Params {
   return {
     $event_id: e.event_id,
     $session_id: e.session_id,
@@ -261,7 +285,7 @@ export function toRow(e: ObsEvent): Record<string, unknown> {
   };
 }
 
-export function toSessionRow(e: ObsEvent): Record<string, unknown> {
+function toSessionRow(e: ObsEvent): Params {
   return {
     $session_id: e.session_id,
     $pool: e.pool ?? "default",
@@ -275,7 +299,7 @@ export function toSessionRow(e: ObsEvent): Record<string, unknown> {
   };
 }
 
-export function rowToSession(row: any): SessionSummary {
+function rowToSession(row: any): SessionSummary {
   let tags: string[] = [];
   try {
     tags = JSON.parse(row.tags_json ?? "[]");
@@ -297,7 +321,7 @@ export function rowToSession(row: any): SessionSummary {
   };
 }
 
-export function rowToEvent(row: any): ObsEvent {
+function rowToEvent(row: any): ObsEvent {
   let tags: string[] = [];
   try {
     tags = JSON.parse(row.tags_json ?? "[]");
